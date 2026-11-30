@@ -56,6 +56,19 @@ pub fn is_minimized(w: &slint::Window) -> bool {
     is_iconic(handle(w))
 }
 
+pub fn animations_enabled() -> bool {
+    let mut enabled: i32 = 1;
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut enabled as *mut i32).cast(),
+            0,
+        );
+    }
+    enabled != 0
+}
+
 /// Масштаб монитора, на котором окно.
 pub fn scale(w: &slint::Window) -> f32 {
     dpi_scale(handle(w))
@@ -263,7 +276,7 @@ pub fn system_light_theme() -> bool {
 }
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_NAME: &str = "yamusic-rs";
+const RUN_NAME: &str = env!("CARGO_PKG_NAME");
 
 /// Команда автозапуска: этот exe, сразу в трее.
 fn autostart_command() -> Option<String> {
@@ -306,7 +319,7 @@ fn is_window(hwnd: isize) -> bool {
 pub fn claim_instance() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
-    let name = wide(r"Local\yamusic_rs_single_instance");
+    let name = wide(r"Local\music_rust_single_instance");
     unsafe {
         let m = CreateMutexW(null(), 0, name.as_ptr());
         if GetLastError() == ERROR_ALREADY_EXISTS {
@@ -337,6 +350,10 @@ pub fn cleanup() {
 
 pub fn config_base() -> PathBuf {
     PathBuf::from(std::env::var("APPDATA").unwrap_or_else(|_| ".".into()))
+}
+
+pub fn cache_base() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(config_base)
 }
 
 pub fn music_dir() -> PathBuf {

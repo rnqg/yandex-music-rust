@@ -13,7 +13,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-const CLASS: &str = "yamusic_rs_tray";
+const CLASS: &str = "music_rust_tray";
 const WM_TRAY: u32 = WM_APP + 1;
 /// Второй запуск просит уже работающий экземпляр показать окно.
 const WM_WAKE: u32 = WM_APP + 2;
@@ -82,7 +82,7 @@ fn add_icon(hwnd: HWND, icon: HICON) {
 
 /// Создаёт значок. События приходят в основной поток через очередь Slint,
 /// а не из оконной процедуры: так их обработка не вкладывается в цикл winit.
-pub fn install(on_event: impl Fn(Event) + 'static, state: impl Fn() -> MenuState + 'static) {
+pub fn install(on_event: impl Fn(Event) + 'static, state: impl Fn() -> MenuState + 'static) -> Option<HWND> {
     unsafe {
         let inst = GetModuleHandleW(null());
         let class = wide(CLASS);
@@ -93,21 +93,27 @@ pub fn install(on_event: impl Fn(Event) + 'static, state: impl Fn() -> MenuState
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), class.as_ptr(), 0, 0, 0, 0, 0, null_mut(), null_mut(), inst, null());
         if hwnd.is_null() {
-            return;
+            return None;
         }
         let icon = load_icon();
         let msg = wide("TaskbarCreated");
         let taskbar_created = RegisterWindowMessageW(msg.as_ptr());
         add_icon(hwnd, icon);
-        // Глобально, чтобы клавиши работали и при свёрнутом окне. Если клавишу уже занял
-        // другой плеер, RegisterHotKey просто вернёт ошибку — тогда она остаётся за ним.
-        for (id, vk) in MEDIA_KEYS {
-            RegisterHotKey(hwnd, id, 0, vk as u32);
-        }
         TRAY.with(|t| {
             *t.borrow_mut() = Some(Tray { hwnd, icon, taskbar_created, on_event: Rc::new(on_event), state: Box::new(state) })
         });
+        Some(hwnd)
     }
+}
+
+pub fn register_media_keys() {
+    TRAY.with(|tray| {
+        if let Some(tray) = tray.borrow().as_ref() {
+            for (id, vk) in MEDIA_KEYS {
+                unsafe { RegisterHotKey(tray.hwnd, id, 0, vk as u32) };
+            }
+        }
+    });
 }
 
 pub fn remove() {

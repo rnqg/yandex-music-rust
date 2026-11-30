@@ -44,6 +44,12 @@ features = [
   "Win32_System_Com",
 ]
 
+[target.'cfg(windows)'.dependencies]
+futures-lite = "2"
+slint = { version = "1.18", default-features = false, features = ["accessibility", "unstable-wgpu-30"] }
+souvlaki = { version = "0.8", default-features = false }
+wgpu = { version = "30", default-features = false, features = ["dx12", "wgsl", "glsl", "naga-ir"] }
+
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 # MPRIS на zbus 5, как у slint: второй копии zbus в сборке нет. async-io и futures-lite

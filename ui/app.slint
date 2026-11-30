@@ -84,7 +84,7 @@ export component AppWindow inherits Window {
     background: Theme.background-color-primary-enabled-basic;
 
     property <bool> new-vibe: App.page == Page.wave;
-    property <bool> wave-fact-available: App.macos && new-vibe && !App.logged-out && !App.mini && !App.fullscreen;
+    property <bool> wave-fact-available: (App.macos || App.windows) && new-vibe && !App.logged-out && !App.mini && !App.fullscreen;
     changed wave-fact-available => { if !wave-fact-available && App.wave-fact-open { App.close-wave-fact(); } }
     changed width => { App.window-resized(); }
     property <length> pad: 8px;

@@ -140,7 +140,8 @@ impl Ctx {
     pub(super) fn quick_key(self: &Rc<Self>, key: PhysicalKey, repeat: bool, mods: winit::keyboard::ModifiersState) -> bool {
         let ui = self.ui();
         let app = ui.global::<App>();
-        if app.get_macos() && mods.super_key() && key == PhysicalKey::Code(KeyCode::KeyK) {
+        let shortcut = (app.get_macos() && mods.super_key()) || (app.get_windows() && mods.control_key());
+        if shortcut && key == PhysicalKey::Code(KeyCode::KeyK) {
             if !repeat { self.quick_toggle(); }
             return true;
         }

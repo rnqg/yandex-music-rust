@@ -9,44 +9,43 @@ fn main() {
         slint_build::CompilerConfiguration::new().with_style("fluent".into()),
     )
     .unwrap();
-    #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         resources::embed();
     }
 }
 
-/// Ресурсы exe: описание (его показывают диспетчер задач и свойства файла) и значок из
-/// `icons/app.ico`. Без rc.exe exe собирается без ресурсов.
-#[cfg(windows)]
 mod resources {
     use super::APP_NAME;
     use std::path::{Path, PathBuf};
 
     pub fn embed() {
-        let Some(rc) = find_rc() else {
-            println!("cargo:warning=rc.exe не найден, exe без значка и описания");
-            return;
-        };
+        println!("cargo:rerun-if-env-changed=RC");
+        let rc = std::env::var_os("RC")
+            .map(PathBuf::from)
+            .or_else(find_rc)
+            .unwrap_or_else(|| PathBuf::from("rc.exe"));
         let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
         let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("icons").join("app.ico");
         println!("cargo:rerun-if-changed={}", icon.display());
         std::fs::copy(&icon, out.join("app.ico")).expect("icons/app.ico");
-        let script = format!("#pragma code_page(65001)\n1 ICON \"app.ico\"\n{}", version_info());
+        let script = format!("#pragma code_page(65001)\n1 ICON \"app.ico\"\n1 24 \"app.manifest\"\n{}", version_info());
         std::fs::write(out.join("app.rc"), script).unwrap();
+        println!("cargo:rerun-if-changed=packaging/windows/app.manifest");
+        std::fs::write(
+            out.join("app.manifest"),
+            include_bytes!("packaging/windows/app.manifest"),
+        ).unwrap();
 
         let res = out.join("app.res");
-        let ok = std::process::Command::new(rc)
+        let status = std::process::Command::new(rc)
             .current_dir(&out)
-            .args(["/nologo", "/fo"])
+            .args(["/nologo", "/c", "65001", "/fo"])
             .arg(&res)
             .arg("app.rc")
             .status()
-            .is_ok_and(|s| s.success());
-        if ok {
-            println!("cargo:rustc-link-arg-bins={}", res.display());
-        } else {
-            println!("cargo:warning=rc.exe завершился с ошибкой, exe без значка и описания");
-        }
+            .expect("Windows resource compiler not found. Set RC to rc.exe or llvm-rc.");
+        assert!(status.success(), "Windows resource compilation failed: {status}");
+        println!("cargo:rustc-link-arg={}", res.display());
     }
 
     fn version_info() -> String {

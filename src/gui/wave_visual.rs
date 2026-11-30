@@ -60,8 +60,7 @@ impl WaveVisual {
                 let (send, receive) = std::sync::mpsc::sync_channel(1);
                 let ready = ui.as_weak();
                 std::thread::spawn(move || {
-                    let result = source().ok_or_else(|| "не найден исходный шейдер".to_string())
-                        .and_then(|source| Painter::new(&device, &source));
+                    let result = load_painter(&device);
                     if send.send(result).is_ok() {
                         let _ = ready.upgrade_in_event_loop(|ui| ui.window().request_redraw());
                     }
@@ -119,6 +118,20 @@ impl WaveVisual {
             self.style.set(Style { liked_at: Some(Instant::now()), ..self.style.get() });
         }
     }
+}
+
+fn load_painter(device: &wgpu::Device) -> Result<Painter, String> {
+    let result = source()
+        .ok_or_else(|| "не найден исходный шейдер".to_string())
+        .and_then(|source| Painter::new(device, &source));
+    #[cfg(windows)]
+    return result.or_else(|_| {
+        let fallback = shader_source(include_str!("wave_fallback.glsl"))
+            .ok_or_else(|| "не удалось подготовить шейдер «Моей волны»".to_string())?;
+        Painter::new(device, &fallback)
+    });
+    #[cfg(not(windows))]
+    result
 }
 
 struct Animation {
@@ -307,6 +320,19 @@ impl Painter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_fallback_shader_is_valid() {
+        use wgpu::naga::{front::glsl, valid, ShaderStage};
+        let source = shader_source(include_str!("wave_fallback.glsl")).unwrap();
+        let module = glsl::Frontend::default()
+            .parse(&glsl::Options::from(ShaderStage::Fragment), &source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty())
+            .validate(&module)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&source)));
+    }
 
     #[test]
     fn installed_wave_shader_draws_distinct_frames() {

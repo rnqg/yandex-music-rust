@@ -43,7 +43,7 @@ component NavLink inherits Rectangle {
 // Навбар — сам TouchArea: так известно, что курсор над ним, и видна кнопка «Свернуть сайдбар».
 export component Navbar inherits TouchArea {
     property <bool> c: App.nav-collapsed;
-    if !App.macos: Image {
+    if !App.macos && !App.windows: Image {
         x: 12px;
         y: 12px;
         width: c ? 48px : 171px;
@@ -55,7 +55,7 @@ export component Navbar inherits TouchArea {
             clicked => { App.navigate(Page.wave); }
         }
     }
-    if App.macos: Rectangle {
+    if App.macos || App.windows: Rectangle {
         property <image> brand: c
             ? (Theme.dark ? Icons.logo-mark-dark : Icons.logo-mark)
             : (Theme.dark ? Icons.logo-dark : Icons.logo);
@@ -127,9 +127,9 @@ export component Navbar inherits TouchArea {
         spacing: 4px;
         NavLink {
             icon: Icons.nav-search; icon-selected: Icons.nav-search; text: T.t("Поиск"); page: Page.search;
-            if App.macos && !App.nav-collapsed: Rectangle {
+            if (App.macos || App.windows) && !App.nav-collapsed: Rectangle {
                 x: parent.width - self.width - 12px;
-                width: 38px;
+                width: App.windows ? 52px : 38px;
                 height: 26px;
                 border-radius: Theme.radius-size-m;
                 background: key-ta.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled;
@@ -137,7 +137,7 @@ export component Navbar inherits TouchArea {
                 accessible-label: T.t("Быстрые действия");
                 accessible-action-default => { App.quick-toggle(); }
                 Text {
-                    text: "⌘K";
+                    text: App.windows ? "Ctrl+K" : "⌘K";
                     font-size: Theme.font-size-label-xs;
                     color: Theme.controls-color-primary-text-enabled;
                     horizontal-alignment: center;

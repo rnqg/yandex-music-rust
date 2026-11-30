@@ -328,18 +328,19 @@ component WaveFilters inherits Rectangle {
 }
 
 export component WavePage inherits Rectangle {
+    property <bool> rich-wave: App.macos || App.windows;
     // Раскладка оригинала: колесо — левые 40%, справа мета с отступами 24 и 48.
     property <length> wheel-w: root.width * 0.4;
     property <length> text-x: wheel-w + 24px;
     property <length> text-w: root.width - text-x - 48px;
     property <length> cx: text-x + text-w / 2;
-    property <length> blob: root.width * (App.macos ? 0.82 : 0.6 * 1.107);
+    property <length> blob: root.width * (root.rich-wave ? 0.82 : 0.6 * 1.107);
     property <bool> paused: App.has-track && !App.playing;
     property <length> title-y: App.wave-context ? 84px : 98px;
     // Высота окна и сдвиги по замерам оригинала при 700–1100: плеер прижат к низу (H − 248),
     // заголовок и пятно — к середине; ниже 800 отступы меньше.
     property <length> wh: root.height + 20px;
-    property <length> dp: App.macos ? root.height - 780px : max(wh - 248px, min(wh - 200px, 600px)) - 600px;
+    property <length> dp: root.rich-wave ? root.height - 780px : max(wh - 248px, min(wh - 200px, 600px)) - 600px;
     property <length> dt: max(wh / 2 - 225px, min(wh / 2 - 209px, 191px)) - 191px;
     property <length> db: max(wh / 2 - 458px, min(wh / 2 - 442px, -42px)) + 42px;
     property <float> progress: App.track-progress;
@@ -349,14 +350,14 @@ export component WavePage inherits Rectangle {
     property <length> artwork-top: max(104px, 110px + dp * 0.12);
     property <length> artwork-height: max(0px, 508px + dp - artwork-top);
     property <length> album-side: clamp(text-w * 0.22, 72px, 96px);
-    property <length> wave-action-size: App.macos ? clamp((text-w - 190px) / 4, 36px, 48px) : 48px;
+    property <length> wave-action-size: root.rich-wave ? clamp((text-w - 190px) / 4, 36px, 48px) : 48px;
     property <length> wave-track-width: min(346px, text-w - 4 * (wave-action-size + 4px));
     property <string> fact: App.wave-message.text;
-    property <string> track-label: (App.macos && paused && App.artists != "" ? App.artists + " — " : "") + App.title
-        + (App.macos && App.track-version != "" ? " (" + App.track-version + ")" : "");
+    property <string> track-label: (root.rich-wave && paused && App.artists != "" ? App.artists + " — " : "") + App.title
+        + (root.rich-wave && App.track-version != "" ? " (" + App.track-version + ")" : "");
     changed fact => { if App.wave-fact-open { App.close-wave-fact(); } }
 
-    if App.macos && App.has-track && App.playing && App.wave-frame.width == 0: Rectangle {
+    if root.rich-wave && App.has-track && App.playing && App.wave-frame.width == 0: Rectangle {
         x: root.width * 0.14;
         y: -root.height * 0.14;
         width: root.width;
@@ -377,7 +378,7 @@ export component WavePage inherits Rectangle {
         image-fit: contain;
         opacity: 0.8;
     }
-    if App.macos && App.wave-frame.width > 0: Image {
+    if root.rich-wave && App.wave-frame.width > 0: Image {
         width: text-w * 2.5;
         height: self.width;
         x: cx - self.width / 2;
@@ -386,7 +387,7 @@ export component WavePage inherits Rectangle {
         image-fit: contain;
         opacity: 0.8;
     }
-    if App.macos && App.has-track && !paused && App.wave-artwork-is-artist: Image {
+    if root.rich-wave && App.has-track && !paused && App.wave-artwork-is-artist: Image {
         x: text-x + 8px;
         y: artwork-top;
         width: text-w - 16px;
@@ -396,7 +397,7 @@ export component WavePage inherits Rectangle {
         accessible-role: image;
         accessible-label: App.artists;
     }
-    if App.macos && App.has-track: Cover {
+    if root.rich-wave && App.has-track: Cover {
         x: cx - self.width / 2;
         y: 480px + dp - self.height;
         width: album-side;
@@ -411,7 +412,7 @@ export component WavePage inherits Rectangle {
             clicked => { App.open-current-album(); }
         }
     }
-    if App.macos && App.has-track && !paused && App.wave-artwork-is-artist && App.artists != "": Rectangle {
+    if root.rich-wave && App.has-track && !paused && App.wave-artwork-is-artist && App.artists != "": Rectangle {
         x: text-x;
         y: 82px;
         width: text-w;
@@ -446,7 +447,7 @@ export component WavePage inherits Rectangle {
             clicked => { App.open-current-artist(0); }
         }
     }
-    if App.macos && App.has-track && !paused && !App.wave-artwork-is-artist && App.artists != "": FitTitle {
+    if root.rich-wave && App.has-track && !paused && !App.wave-artwork-is-artist && App.artists != "": FitTitle {
         x: text-x;
         y: title-y;
         width: text-w;
@@ -521,14 +522,14 @@ export component WavePage inherits Rectangle {
         font-weight: 700;
         color: Theme.controls-color-primary-default-enabled;
     }
-    if App.has-track && App.wave-context && !App.macos: ContextPill {
+    if App.has-track && App.wave-context && !root.rich-wave: ContextPill {
         x: text-x;
         y: 24px;
         width: text-w;
         text: App.source-title;
         reset => { App.reset-wave(); }
     }
-    if App.has-track && App.wave-context && App.macos: MacContextPill {
+    if App.has-track && App.wave-context && root.rich-wave: MacContextPill {
         x: text-x;
         y: 22px;
         width: text-w;
@@ -551,7 +552,7 @@ export component WavePage inherits Rectangle {
         text: T.t("Моя волна");
         horizontal-alignment: center;
         font-family: WaveType.heading;
-        font-size: (App.macos ? clamp(floor(104 * text-w / max(1px, idle-measure.preferred-width)) * 1px - 1px,
+        font-size: (root.rich-wave ? clamp(floor(104 * text-w / max(1px, idle-measure.preferred-width)) * 1px - 1px,
             48px, App.plus ? 103px : 71px) : 103px / App.ui-scale);
         font-weight: 700;
         color: #ffffff;
@@ -575,7 +576,7 @@ export component WavePage inherits Rectangle {
     if !App.has-track: Icon { x: cx - 76px + 140px; y: 600px + dp; source: Icons.next; size: 24px; colorize: #ffffff14; }
 
     // Исполнитель крупно: клик открывает его страницу.
-    if !App.macos && App.has-track && !paused: FitTitle {
+    if !root.rich-wave && App.has-track && !paused: FitTitle {
         x: text-x;
         y: title-y;
         width: text-w;
@@ -587,7 +588,7 @@ export component WavePage inherits Rectangle {
     }
 
     // Обложка открывает альбом трека, а не плеер на весь экран.
-    if !App.macos && App.has-track: Cover {
+    if !root.rich-wave && App.has-track: Cover {
         x: cx - 48px;
         y: 384px + dp;
         width: 96px;
@@ -643,7 +644,7 @@ export component WavePage inherits Rectangle {
             border-radius: 32px;
             background: #ffffff14;
             accessible-role: slider;
-            accessible-label: root.track-label + (App.macos && App.track-explicit ? " · 18+" : "") + " · " + T.t("Управление таймкодом");
+            accessible-label: root.track-label + (root.rich-wave && App.track-explicit ? " · 18+" : "") + " · " + T.t("Управление таймкодом");
             accessible-enabled: App.duration > 0;
             accessible-value: App.position;
             accessible-value-minimum: 0;
@@ -671,20 +672,20 @@ export component WavePage inherits Rectangle {
                 font-weight: 700;
             }
             Text {
-                width: parent.width - (App.macos ? (App.track-explicit ? 46px : 24px) : 52px);
+                width: parent.width - (root.rich-wave ? (App.track-explicit ? 46px : 24px) : 52px);
                 height: 44px;
                 text: root.track-label;
                 horizontal-alignment: center;
                 vertical-alignment: center;
                 overflow: elide;
                 font-family: WaveType.heading;
-                font-size: !App.macos || track-measure.preferred-width <= self.width ? Theme.font-size-headline-xs
+                font-size: !root.rich-wave || track-measure.preferred-width <= self.width ? Theme.font-size-headline-xs
                     : track-measure.preferred-width * 0.8 <= self.width ? Theme.font-size-label-l : Theme.font-size-label-m;
-                wrap: App.macos ? word-wrap : no-wrap;
+                wrap: root.rich-wave ? word-wrap : no-wrap;
                 font-weight: 700;
                 color: #ffffffb3;
             }
-            if App.macos && App.track-explicit: Icon {
+            if root.rich-wave && App.track-explicit: Icon {
                 x: parent.width - 30px;
                 size: 14px;
                 source: Icons.explicit;
@@ -742,7 +743,7 @@ export component WavePage inherits Rectangle {
         }
     }
 
-    if App.macos && !App.logged-out: GlassButton {
+    if root.rich-wave && !App.logged-out: GlassButton {
         x: cx + 110px;
         y: 592px + dp;
         width: 40px;
@@ -773,11 +774,11 @@ export component WavePage inherits Rectangle {
             accessible-role: button;
             accessible-label: T.t(App.playing ? "Пауза" : "Воспроизведение");
             accessible-action-default => { App.play-pause(); }
-            background: App.macos && App.playing
+            background: root.rich-wave && App.playing
                 ? (play-ta.has-hover ? Theme.controls-color-secondary-default-hovered : Theme.controls-color-secondary-default-enabled)
                 : (play-ta.has-hover ? Theme.controls-color-primary-default-hovered : Theme.controls-color-primary-default-enabled);
             animate background { duration: App.motion ? 150ms : 0ms; }
-            Icon { source: App.playing ? Icons.pause-big : Icons.play-big; size: 32px; colorize: App.macos && App.playing ? #ffffff : #000; }
+            Icon { source: App.playing ? Icons.pause-big : Icons.play-big; size: 32px; colorize: root.rich-wave && App.playing ? #ffffff : #000; }
             play-ta := TouchArea { mouse-cursor: MouseCursor.pointer; clicked => { App.play-pause(); } }
         }
         Rectangle {
@@ -790,7 +791,7 @@ export component WavePage inherits Rectangle {
         }
     }
 
-    if App.macos && App.has-track && (fact != "" || App.wave-message.action-title != ""): Rectangle {
+    if root.rich-wave && App.has-track && (fact != "" || App.wave-message.action-title != ""): Rectangle {
         x: text-x + 24px;
         y: 684px + dp;
         width: text-w - 48px;
@@ -895,7 +896,7 @@ export component WavePage inherits Rectangle {
             color: #ffffff80;
         }
     }
-    if App.macos && !App.logged-out: GlassButton {
+    if root.rich-wave && !App.logged-out: GlassButton {
         x: parent.width - self.width - 60px;
         y: 12px;
         width: 36px;

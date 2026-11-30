@@ -34,7 +34,7 @@ pub const PRESETS: [(&str, [f32; 10]); 19] = [
 
 /// Настройки, общие для UI и аудиопотока.
 pub struct EqParams {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     pub(crate) spectrum: Arc<crate::spectrum::Spectrum>,
     on: AtomicBool,
     preamp: AtomicU32,
@@ -47,7 +47,7 @@ pub struct EqParams {
 impl Default for EqParams {
     fn default() -> Self {
         EqParams {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             spectrum: Default::default(),
             on: AtomicBool::new(false),
             preamp: AtomicU32::new(1.0f32.to_bits()),
@@ -153,7 +153,7 @@ pub struct Eq<S> {
     mix_upper: [f32; 8],
     upper_alpha: f32,
     echo: Echo,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     mono: f32,
 }
 
@@ -165,10 +165,10 @@ impl<S: Source<Item = f32>> Eq<S> {
         let echo = Echo::new(inner.sample_rate(), inner.channels());
         let mut eq = Eq { inner, params, version: 0, on: false, preamp: 1.0, bands: Vec::with_capacity(10), state: Vec::new(), ch: 0, count: 0, fade, frame_gain: 1.0,
             mix_low: [0.0; 8], mix_alpha, mix_upper: [0.0; 8], upper_alpha, echo,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(windows, target_os = "macos"))]
             mono: 0.0,
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         eq.params.spectrum.set_rate(eq.inner.sample_rate());
         eq.refresh();
         eq
@@ -242,7 +242,7 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
             } else { self.echo.milliseconds = 0; }
         }
         y *= self.fade.headroom;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if self.params.spectrum.active.load(Ordering::Relaxed) {
             self.mono += y;
             if self.ch == 0 {
@@ -278,7 +278,7 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
         self.mix_low.fill(0.0);
         self.mix_upper.fill(0.0);
         self.echo.milliseconds = 0;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         { self.mono = 0.0; }
         self.inner.try_seek(pos)
     }

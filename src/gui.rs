@@ -6,7 +6,7 @@ mod history_ui;
 mod landing_ui;
 mod multivibe;
 mod quick_actions;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod wave_visual;
 
 use crate::api::{album_kind_word, personal_wave_seeds, Account, AccountError, Album, Api, Card, Collection, Pin, Playlist, Track, WaveFilters, WheelAction};
@@ -131,7 +131,7 @@ struct Ctx {
     lyric_tick: Timer,
     volume_save: Timer,
     eq_save: Timer,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     wave_visual: Rc<wave_visual::WaveVisual>,
     #[cfg(target_os = "macos")]
     window_occluded: Cell<bool>,
@@ -254,13 +254,16 @@ impl Ctx {
         app.set_has_track(started && s.track.is_some());
         app.set_playing(s.playing);
         app.set_loading(s.loading);
-        #[cfg(target_os = "macos")]
-        app.set_smooth_progress(
-            started && s.playing && !s.loading && !self.window_occluded.get() && !ui.window().is_minimized()
-                && s.duration == app.get_duration()
-                && s.track.as_ref().is_some_and(|track| track.id == app.get_track_id().as_str())
-                && (0.0..=0.5).contains(&(s.position - app.get_position())),
-        );
+        let visible = self.window_visible(&ui);
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            app.set_smooth_progress(
+                started && s.playing && !s.loading && visible
+                    && s.duration == app.get_duration()
+                    && s.track.as_ref().is_some_and(|track| track.id == app.get_track_id().as_str())
+                    && (0.0..=0.5).contains(&(s.position - app.get_position())),
+            );
+        }
         app.set_position(s.position);
         app.set_duration(s.duration);
         app.set_volume(volume);
@@ -288,12 +291,11 @@ impl Ctx {
         let playing_now = started && s.playing;
         let track_color = s.track.as_ref().and_then(|t| t.color);
         self.sync_vibe(playing_now, track_color);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             let visible = app.get_page() == Page::Wave && !app.get_mini() && !app.get_logged_out() && !app.get_fullscreen()
-                && !self.window_occluded.get()
-                && !ui.window().is_minimized() && ui.window().with_winit_window(|w| w.is_visible()).flatten().unwrap_or(true);
-            let animate = visible && app.get_motion() && !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion();
+                && visible;
+            let animate = visible && app.get_motion() && sys::animations_enabled();
             self.wave_visual.show(&ui, animate, playing_now, track_color.filter(|_| playing_now), s.volume);
         }
 
@@ -313,7 +315,7 @@ impl Ctx {
             app.set_cover_big(Image::default());
             self.images.trim();
         }
-        self.sync_lyric_timer(showing_lyrics && s.playing);
+        self.sync_lyric_timer(showing_lyrics && s.playing && visible);
         let Some(t) = s.track.filter(|_| started) else {
             app.set_track_id(SharedString::new());
             app.set_title(SharedString::new());
@@ -376,6 +378,19 @@ impl Ctx {
         }
     }
 
+    fn window_visible(&self, ui: &AppWindow) -> bool {
+        let window = ui.window();
+        #[cfg(target_os = "macos")]
+        if self.window_occluded.get() {
+            return false;
+        }
+        #[cfg(windows)]
+        return !window.is_minimized() && sys::is_shown(window);
+        #[cfg(not(windows))]
+        return !window.is_minimized()
+            && window.with_winit_window(|native| native.is_visible()).flatten().unwrap_or(true);
+    }
+
     fn sync_lyric_timer(self: &Rc<Self>, enabled: bool) {
         if !enabled {
             self.lyric_tick.stop();
@@ -385,7 +400,7 @@ impl Ctx {
                 if let Some(ctx) = weak.upgrade() {
                     let ui = ctx.ui();
                     let app = ui.global::<App>();
-                    if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing() {
+                    if app.get_fullscreen() && app.get_fs_mode() == 2 && app.get_playing() && ctx.window_visible(&ui) {
                         ctx.update_lyric_current(ctx.player.position());
                     } else {
                         ctx.lyric_tick.stop();
@@ -1486,8 +1501,6 @@ const SUPPORT_CHAT: &str =
     "https://yandex.ru/chat?context=%7B%22entrypoint%22%3A%22web_desktop%22%7D#/user/ee219503-b69b-9484-405b-6877a510e13c";
 
 fn quit() {
-    #[cfg(windows)]
-    crate::tray::remove();
     let _ = slint::quit_event_loop();
 }
 
@@ -1926,7 +1939,7 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
         lyric_tick: Timer::default(),
         volume_save: Timer::default(),
         eq_save: Timer::default(),
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         wave_visual: wave_visual::WaveVisual::attach(&ui, player.eq.spectrum.clone()),
         #[cfg(target_os = "macos")]
         window_occluded: Cell::new(false),
@@ -2303,7 +2316,7 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
     // Как у оригинала на Windows: пока играет трек, окно прячется в трей, иначе приложение закрывается.
     // На Linux трея пока нет, там закрытие всегда выход.
     #[cfg(windows)]
-    {
+    let media = {
         let weak = ui.as_weak();
         let p = player.clone();
         app.on_close(move || {
@@ -2318,8 +2331,13 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
             }
             quit();
         });
-        install_tray(&ui, &player);
-    }
+        let hwnd = install_tray(&ui, &player);
+        let media = hwnd.and_then(|hwnd| crate::media::install(&ui, &player, Some(hwnd)));
+        if media.is_none() {
+            crate::tray::register_media_keys();
+        }
+        media
+    };
     #[cfg(not(windows))]
     {
         app.on_close(quit);
@@ -2332,7 +2350,7 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
     }
 
     #[cfg(target_os = "macos")]
-    let media = crate::media::install(&ui, &player);
+    let media = crate::media::install(&ui, &player, None);
     #[cfg(target_os = "macos")]
     {
         let player = player.clone();
@@ -2444,7 +2462,7 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
         ctx.st.borrow().cfg.save();
     }
     save_places(&ui, &places);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "macos"))]
     drop(media);
     sys::cleanup();
     // Фоновые потоки (аудио, сеть, обложки) не ждём: иначе процесс может остаться
@@ -2504,7 +2522,7 @@ fn install_mpris(ui: &AppWindow, player: &Player) {
 }
 
 #[cfg(windows)]
-fn install_tray(ui: &AppWindow, player: &Player) {
+fn install_tray(ui: &AppWindow, player: &Player) -> Option<*mut std::ffi::c_void> {
     let weak = ui.as_weak();
     let p = player.clone();
     crate::tray::install(
@@ -2546,7 +2564,7 @@ fn install_tray(ui: &AppWindow, player: &Player) {
                 }
             }
         },
-    );
+    )
 }
 
 // ---------- цвета волны и плеера ----------
@@ -4257,7 +4275,7 @@ impl Ctx {
 
     fn like(self: &Rc<Self>, t: Track) {
         let now = !self.player.is_liked(&t.id);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(windows, target_os = "macos"))]
         if now && self.st.borrow().track_id.as_deref() == Some(t.id.as_str()) {
             self.wave_visual.like();
         }

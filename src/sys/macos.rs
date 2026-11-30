@@ -307,3 +307,6 @@ pub fn on_wake(f: impl Fn() + Send + 'static) {
 pub fn cleanup() {
     INSTANCE.lock().unwrap().take();
 }
+pub fn animations_enabled() -> bool {
+    !objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+}

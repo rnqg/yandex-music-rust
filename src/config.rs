@@ -130,15 +130,20 @@ pub fn dir() -> PathBuf {
     static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
     DIR.get_or_init(|| {
         let base = crate::sys::config_base();
-        let dir = base.join("yamusic-rs");
-        if !dir.exists() {
-            if let Some(old) = ["yamusic-lite", "yawave"].iter().map(|n| base.join(n)).find(|p| p.exists()) {
-                if std::fs::rename(&old, &dir).is_err() {
-                    return old;
+        #[cfg(windows)]
+        return base.join(env!("CARGO_PKG_NAME"));
+        #[cfg(not(windows))]
+        {
+            let dir = base.join("yamusic-rs");
+            if !dir.exists() {
+                if let Some(old) = ["yamusic-lite", "yawave"].iter().map(|n| base.join(n)).find(|p| p.exists()) {
+                    if std::fs::rename(&old, &dir).is_err() {
+                        return old;
+                    }
                 }
             }
+            dir
         }
-        dir
     })
     .clone()
 }
@@ -146,7 +151,7 @@ pub fn dir() -> PathBuf {
 /// Скачанные шрифты и значки. На Windows лежат рядом с настройками, на Linux — в ~/.cache.
 pub fn cache_dir() -> PathBuf {
     #[cfg(windows)]
-    return dir();
+    return crate::sys::cache_base().join(env!("CARGO_PKG_NAME"));
     #[cfg(not(windows))]
     return crate::sys::cache_base().join("yamusic-rs");
 }

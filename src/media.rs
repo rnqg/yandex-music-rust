@@ -18,14 +18,20 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.controls.set_playback(MediaPlayback::Stopped);
         let _ = self.controls.set_metadata(MediaMetadata::default());
+        #[cfg(windows)]
+        let _ = self.controls.detach();
     }
 }
 
-pub fn install(ui: &AppWindow, player: &Player) -> Option<Timer> {
+pub fn install(
+    ui: &AppWindow,
+    player: &Player,
+    hwnd: Option<*mut std::ffi::c_void>,
+) -> Option<Timer> {
     let mut controls = MediaControls::new(PlatformConfig {
         dbus_name: env!("CARGO_PKG_NAME"),
         display_name: env!("APP_NAME"),
-        hwnd: None,
+        hwnd,
     })
     .map_err(|error| crate::config::log(format!("Пункт управления: {error}")))
     .ok()?;

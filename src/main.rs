@@ -18,7 +18,7 @@ mod history;
 mod i18n;
 mod images;
 mod landing;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod media;
 #[cfg(target_os = "linux")]
 mod mpris;
@@ -30,7 +30,7 @@ mod playback_rules;
 mod secret;
 #[cfg(target_os = "macos")]
 mod session_file;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 mod spectrum;
 mod stream;
 #[cfg_attr(windows, path = "sys/windows.rs")]
@@ -63,8 +63,17 @@ fn main() -> Result<(), slint::PlatformError> {
     }
     let cfg = config::Config::load_settings();
     let backend = slint::BackendSelector::new().backend_name("winit".into());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     let backend = backend.renderer_name("skia-software".into());
+    #[cfg(windows)]
+    let backend = backend.renderer_name(
+        if std::env::args_os().any(|arg| arg == "--software-rendering") {
+            "skia-software"
+        } else {
+            "skia"
+        }
+        .into(),
+    );
     #[cfg(target_os = "macos")]
     let backend = {
         use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;

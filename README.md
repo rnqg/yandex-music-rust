@@ -4,11 +4,13 @@
 
 # Яндекс Музыка Rust
 
-Независимый плеер для Mac. В «Моей волне» можно убрать повторы, между треками включить кроссфейд, а поверх рабочих окон оставить мини-плеер.
+Независимый плеер для macOS и Windows. В «Моей волне» можно убрать повторы, между треками включить кроссфейд, а поверх рабочих окон оставить мини-плеер.
 
 **[Скачать для Mac · DMG, 14 МБ](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg)**
 
 Apple Silicon · macOS 13 и новее · [Релиз 1.2.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.2.0)
+
+**[Скачать для Windows · ZIP, 14 МБ](https://github.com/rnqg/yandex-music-rust/releases/download/windows-v1.2.0/music-rust-1.2.0-windows-x64-portable.zip)** · Windows 10 и 11 x64
 
 [Установка](#установка) · [Звук](#звук) · [Быстрые действия](#быстрые-действия) · [Замеры на Mac](#размер-на-mac)
 
@@ -86,6 +88,12 @@ Apple Silicon · macOS 13 и новее · [Релиз 1.2.0](https://github.com
 
 ## Установка
 
+### Windows
+
+Распакуйте ZIP и откройте **music-rust.exe**. Войдите по коду на **ya.ru/device**. Быстрые действия в плеере открываются по **Ctrl+K**. [EXE отдельно, исходники и все файлы релиза](https://github.com/rnqg/yandex-music-rust/releases/tag/windows-v1.2.0)
+
+### macOS
+
 1. Скачайте и откройте установщик. [Скачать DMG для Apple Silicon](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg)
 2. Перетащите **Яндекс Музыка Rust** в **Программы** и запустите оттуда.
 3. Плеер покажет код. Нажмите **«Открыть ya.ru/device»** и подтвердите вход в свой аккаунт. Вход сохранится на этом Mac. Для полных треков нужен Яндекс Плюс.
@@ -122,7 +130,7 @@ bash tools/macos-dmg.sh ./music-rust-macos-arm64.dmg
 
 ## Другие платформы
 
-Версии для Windows, Linux, iOS и Android в разработке.
+Версии для Linux, iOS и Android в разработке.
 
 [Сообщить об ошибке](https://github.com/rnqg/yandex-music-rust/issues) · [Написать @dozhr](https://t.me/dozhr)
 
