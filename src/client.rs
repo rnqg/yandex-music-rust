@@ -9,8 +9,10 @@ use std::sync::OnceLock;
 /// Адрес API Музыки.
 pub const API_BASE: &str = "https://api.music.yandex.net";
 
-/// Вход — по коду устройства на ya.ru/device.
-pub const OAUTH_CLIENT_ID: &str = match option_env!("MUSIC_RUST_OAUTH_CLIENT_ID") { Some(value) => value, None => "" };
+pub const OAUTH_CLIENT_ID: &str = match option_env!("MUSIC_RUST_OAUTH_CLIENT_ID") {
+    Some(value) if !value.is_empty() => value,
+    _ => "593c3c65e73245a29b25ae2c72d639e2",
+};
 pub const OAUTH_CLIENT_SECRET: &str = match option_env!("MUSIC_RUST_OAUTH_CLIENT_SECRET") { Some(value) => value, None => "" };
 pub const OAUTH_BASE: &str = "https://oauth.yandex.ru";
 

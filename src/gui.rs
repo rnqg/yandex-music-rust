@@ -126,6 +126,8 @@ struct Ctx {
     /// Лёгкий режим работы: без анимаций, кэши меньше.
     lite: Cell<bool>,
     player: Player,
+    browser_login: RefCell<Option<Arc<crate::auth::BrowserLogin>>>,
+    pending_login: RefCell<Option<crate::auth::Token>>,
     discord: Arc<crate::discord::Discord>,
     images: Images,
     lyric_tick: Timer,
@@ -1938,6 +1940,8 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
         ui: ui.as_weak(),
         lite: Cell::new(lite),
         player: player.clone(),
+        browser_login: RefCell::new(None),
+        pending_login: RefCell::new(None),
         discord,
         images: Images::new(lite),
         lyric_tick: Timer::default(),
@@ -2771,72 +2775,109 @@ fn file_name(s: &str) -> String {
 impl Ctx {
     // ---------- вход ----------
 
-    /// Показать экран входа и запросить код устройства; дальше поток ждёт подтверждения.
     fn login_start(self: &Rc<Self>) {
-        static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let gen = GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        self.browser_login.borrow_mut().take();
+        self.pending_login.borrow_mut().take();
         let ui = self.ui();
         let app = ui.global::<App>();
         app.set_logged_out(true);
         app.set_collection_color(Color::default());
+        app.set_restoring_login(false);
         app.set_login_retry(false);
         app.set_login_code(SharedString::new());
         app.set_login_error(SharedString::new());
-        let mut cfg = self.st.borrow().cfg.clone();
-        let weak = self.ui.clone();
-        std::thread::spawn(move || {
-            let alive = || GEN.load(Ordering::SeqCst) == gen;
-            let set = move |code: String, err: String| {
-                let w = weak.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = w.upgrade() {
-                        let app = ui.global::<App>();
-                        app.set_login_code(code.into());
-                        app.set_login_error(err.into());
-                    }
-                });
-            };
-            let dc = match crate::auth::device_code() {
-                Ok(dc) => dc,
-                Err(e) => return set(String::new(), format!("Не удалось получить код: {e}")),
-            };
-            set(dc.user_code.clone(), String::new());
-            let deadline = Instant::now() + Duration::from_secs(dc.expires_in);
-            while alive() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_secs(dc.interval));
-                if !alive() {
+    }
+
+    fn open_login(self: &Rc<Self>) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if app.get_restoring_login() {
+            return;
+        }
+        if app.get_login_retry() {
+            self.login_start();
+        }
+        let mut current = self.browser_login.borrow_mut();
+        if current.is_none() {
+            match crate::auth::BrowserLogin::new() {
+                Ok(login) => *current = Some(Arc::new(login)),
+                Err(error) => {
+                    app.set_login_error(error.into());
                     return;
                 }
-                match crate::auth::poll(&dc.device_code) {
-                    crate::auth::Poll::Pending => continue,
-                    crate::auth::Poll::Failed(e) => return set(String::new(), format!("Вход не удался: {e}")),
-                    crate::auth::Poll::Done(t) => {
-                        if !alive() {
-                            return;
-                        }
-                        let _ = slint::invoke_from_event_loop(move || {
-                            with_ctx(|c| c.ui().global::<App>().set_restoring_login(true));
-                        });
-                        let account = Api::new(&t.access).account();
-                        cfg.token = Some(t.access);
-                        cfg.refresh_token = t.refresh;
-                        cfg.token_expires = t.expires_in.map(|s| crate::config::now_secs().saturating_add(s));
-                        if matches!(account, Err(AccountError::Forbidden)) {
-                            let _ = slint::invoke_from_event_loop(move || {
-                                with_ctx(|c| c.show_login_retry("Яндекс не разрешил этому приложению доступ к Музыке (403)"));
-                            });
-                            return;
-                        }
-                        let sealed = cfg.seal_credentials();
-                        let _ = slint::invoke_from_event_loop(move || {
-                            with_ctx(|c| c.finish_login(cfg, Some(sealed), account));
-                        });
-                        return;
+            }
+        }
+        if let Some(login) = current.as_ref() {
+            app.set_login_error(SharedString::new());
+            sys::open_url(login.url(&crate::auth::device_id()).as_str());
+        }
+    }
+
+    fn submit_login(self: &Rc<Self>, code: String) {
+        let ui = self.ui();
+        let app = ui.global::<App>();
+        if app.get_restoring_login() || code.trim().is_empty() {
+            return;
+        }
+        let Some(login) = self.browser_login.borrow().clone() else {
+            app.set_login_error("Сначала откройте Яндекс ID из этого окна.".into());
+            return;
+        };
+        app.set_login_error(SharedString::new());
+        app.set_restoring_login(true);
+        std::thread::spawn(move || {
+            let result = login.exchange(&code);
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
+                let ui = ctx.ui();
+                let app = ui.global::<App>();
+                app.set_login_code(SharedString::new());
+                match result {
+                    Ok(token) => {
+                        ctx.browser_login.borrow_mut().take();
+                        ctx.check_new_account(token);
+                    }
+                    Err(error) => {
+                        app.set_restoring_login(false);
+                        app.set_login_error(error.into());
                     }
                 }
-            }
-            if alive() {
-                set(String::new(), "Код устарел".into());
+            }));
+        });
+    }
+
+    fn check_new_account(self: &Rc<Self>, token: crate::auth::Token) {
+        self.ui().global::<App>().set_restoring_login(true);
+        let mut cfg = self.st.borrow().cfg.clone();
+        std::thread::spawn(move || {
+            match Api::new(&token.access).account() {
+                Ok(account) => {
+                    cfg.token = Some(token.access);
+                    cfg.refresh_token = token.refresh;
+                    cfg.token_expires = token.expires_in.map(|s| crate::config::now_secs().saturating_add(s));
+                    let sealed = cfg.seal_credentials();
+                    let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
+                        ctx.finish_login(cfg, Some(sealed), Ok(account));
+                    }));
+                }
+                Err(error) => {
+                    let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
+                        match error {
+                            AccountError::Unavailable(_) => {
+                                *ctx.pending_login.borrow_mut() = Some(token);
+                                ctx.show_login_retry("Не удалось подключиться к Яндекс Музыке");
+                            }
+                            AccountError::Forbidden | AccountError::Unauthorized => {
+                                ctx.login_start();
+                                let message = if matches!(error, AccountError::Forbidden) {
+                                    "Яндекс Музыка отклонила запрос аккаунта (403)."
+                                } else {
+                                    "Яндекс Музыка не приняла токен. Войдите заново."
+                                };
+                                ctx.ui().global::<App>().set_login_error(message.into());
+                            }
+                        }
+                    }));
+                }
             }
         });
     }
@@ -2857,7 +2898,7 @@ impl Ctx {
                 }
             }
             (Err(AccountError::Forbidden), _) => {
-                self.show_login_retry("Яндекс не разрешил этому приложению доступ к Музыке (403)");
+                self.show_login_retry("Яндекс Музыка отклонила запрос аккаунта (403).");
             }
             (Err(AccountError::Unavailable(error)), _) => {
                 log(format!("Вход: {error}"));
@@ -2884,7 +2925,12 @@ impl Ctx {
         }
         if app.get_login_retry() {
             app.set_restoring_login(true);
-            restore_login(self.st.borrow().cfg.clone());
+            let pending = self.pending_login.borrow_mut().take();
+            if let Some(token) = pending {
+                self.check_new_account(token);
+            } else {
+                restore_login(self.st.borrow().cfg.clone());
+            }
         } else {
             self.login_start();
         }
@@ -4802,13 +4848,8 @@ fn register_extra(app: &App) {
             }
         })
     });
-    app.on_login_open(|| sys::open_url("https://ya.ru/device"));
-    app.on_login_copy(|| {
-        with_ctx(|c| {
-            sys::copy_text(&c.ui().global::<App>().get_login_code());
-            c.toast("Код скопирован");
-        })
-    });
+    app.on_login_open(|| with_ctx(|ctx| ctx.open_login()));
+    app.on_login_submit(|code| with_ctx(|ctx| ctx.submit_login(code.to_string())));
     app.on_menu_playlist(|i| with_ctx(|c| c.menu_playlist(i.max(0) as usize)));
     app.on_jump_queue(|i| with_ctx(|c| c.player.send(Cmd::Jump(i.max(0) as usize))));
     app.on_open_plus(|| sys::open_url("https://plus.yandex.ru/"));

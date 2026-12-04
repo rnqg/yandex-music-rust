@@ -505,15 +505,14 @@ export global App {
     // Есть словари для en/uz/kk (из установленного официального клиента).
     in property <bool> translations: true;
 
-    // Вход по коду устройства.
     in property <bool> logged-out;
     in property <bool> restoring-login;
     in property <bool> login-retry;
-    in property <string> login-code;
+    in-out property <string> login-code;
     in property <string> login-error;
     callback login-start();
     callback login-open();
-    callback login-copy();
+    callback login-submit(string);
     callback account-action(string);
     in property <bool> unique-wave;
     in property <bool> crossfade;

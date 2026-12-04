@@ -192,10 +192,12 @@ export component PillButton inherits Rectangle {
     in property <image> icon;
     in property <bool> has-icon;
     in property <bool> primary;
+    in property <bool> enabled: true;
     callback clicked;
     accessible-role: button;
     accessible-label: root.text;
-    accessible-action-default => { root.clicked(); }
+    accessible-enabled: enabled;
+    accessible-action-default => { if root.enabled { root.clicked(); } }
     height: 40px;
     width: label.preferred-width + (has-icon ? 24px + 4px : 0px) + 2 * 16px;
     border-radius: self.height / 2;
@@ -221,6 +223,7 @@ export component PillButton inherits Rectangle {
         }
     }
     ta := TouchArea {
+        enabled: root.enabled;
         mouse-cursor: MouseCursor.pointer;
         clicked => { root.clicked(); }
     }
