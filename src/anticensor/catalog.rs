@@ -27,7 +27,8 @@ pub(super) struct Recording {
 struct Catalog {
     audio: HashMap<u64, Vec<Recording>>,
     tracks: HashMap<u64, Value>,
-    albums: HashMap<u64, Vec<u64>>,
+    albums: HashMap<u64, Vec<Vec<u64>>>,
+    aliases: HashMap<u64, u64>,
 }
 
 #[derive(Deserialize)]
@@ -168,7 +169,7 @@ fn merge(documents: Vec<Value>) -> Res<Catalog> {
                             })
                             .collect::<Vec<_>>();
                         if !order.is_empty() {
-                            catalog.albums.entry(id).or_insert(order);
+                            catalog.albums.entry(id).or_default().push(order);
                         }
                     }
                     for storage in source.storages {
@@ -225,6 +226,33 @@ fn merge(documents: Vec<Value>) -> Res<Catalog> {
             return Err(format!("пустой источник {}", SOURCES[index].0));
         }
     }
+    for variants in catalog.albums.values() {
+        let first = &variants[0];
+        for alternative in &variants[1..] {
+            if first.len() != alternative.len() {
+                continue;
+            }
+            for (&a, &b) in first.iter().zip(alternative) {
+                if a == b {
+                    continue;
+                }
+                let (Some(left), Some(right)) = (catalog.tracks.get(&a), catalog.tracks.get(&b))
+                else {
+                    continue;
+                };
+                if left["title"].as_str().is_some()
+                    && left["title"] == right["title"]
+                    && left["artists"]
+                        .as_array()
+                        .is_some_and(|artists| !artists.is_empty())
+                    && left["artists"] == right["artists"]
+                {
+                    catalog.aliases.insert(a, b);
+                    catalog.aliases.insert(b, a);
+                }
+            }
+        }
+    }
     Ok(catalog)
 }
 
@@ -265,23 +293,42 @@ pub(crate) fn count() -> usize {
 pub(super) fn lyrics_url(track: &str) -> Option<String> {
     let id = track.split(':').next()?.parse().ok()?;
     let catalog = active().read().unwrap();
-    let raw = catalog
-        .tracks
-        .get(&id)?
-        .pointer("/__fckCensor/lyrics")?
-        .as_str()?;
+    let raw = [Some(&id), catalog.aliases.get(&id)]
+        .into_iter()
+        .flatten()
+        .find_map(|key| {
+            catalog
+                .tracks
+                .get(key)?
+                .pointer("/__fckCensor/lyrics")?
+                .as_str()
+        })?;
     let path = raw.strip_prefix("https://").unwrap_or(raw);
     path.starts_with("raw.githubusercontent.com/")
         .then(|| format!("https://{path}"))
 }
 
-pub(super) fn album_order(id: &str) -> Option<Vec<u64>> {
-    active()
-        .read()
-        .unwrap()
-        .albums
-        .get(&id.parse::<u64>().ok()?)
-        .cloned()
+pub(super) fn album_order(id: u64, native: &std::collections::HashSet<u64>) -> Option<Vec<u64>> {
+    let catalog = active().read().unwrap();
+    let orders = catalog.albums.get(&id)?;
+    let mut order = Vec::new();
+    for variant in orders {
+        let mut next = None;
+        for &track in variant.iter().rev() {
+            let alias = catalog.aliases.get(&track).copied();
+            let id = alias
+                .filter(|i| native.contains(i) && !native.contains(&track))
+                .unwrap_or(track);
+            if let Some(at) = order.iter().position(|&i| i == id || Some(i) == alias) {
+                next = Some(at);
+            } else {
+                let at = next.unwrap_or(order.len());
+                order.insert(at, id);
+                next = Some(at);
+            }
+        }
+    }
+    Some(order)
 }
 
 pub(super) fn album_patch(id: u64) -> Option<(Value, u32)> {
@@ -379,7 +426,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("/25319594.lrc"));
-        assert!(catalog.albums[&24720439].contains(&142464338));
+        assert!(catalog.albums[&24720439]
+            .iter()
+            .flatten()
+            .any(|id| *id == 142464338));
+        assert_eq!(catalog.aliases[&142464338], 600000001000045);
         assert_eq!(catalog.audio.len(), 2619);
         assert_eq!(catalog.audio.values().map(Vec::len).sum::<usize>(), 4768);
         for mirrors in catalog.audio.values() {

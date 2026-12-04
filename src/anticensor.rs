@@ -51,17 +51,30 @@ pub(crate) fn lyrics(track: &str) -> Option<crate::api::Lyrics> {
                 .ok()
         })
         .as_ref()?;
-    let response = http.get(url).send().ok()?.error_for_status().ok()?;
+    let response = http.get(&url).send().ok()?.error_for_status().ok()?;
     let bytes = catalog::read_bounded(response, 512 * 1024).ok()?;
-    let text = std::str::from_utf8(&bytes)
+    parse_lyrics_file(&url, &bytes)
+}
+
+fn parse_lyrics_file(url: &str, bytes: &[u8]) -> Option<crate::api::Lyrics> {
+    let body = std::str::from_utf8(bytes)
         .ok()?
         .trim_start_matches('\u{feff}');
-    let synced = crate::api::parse_lrc(text);
-    (!synced.is_empty()).then(|| crate::api::Lyrics {
-        synced,
+    let path = url.split(['?', '#']).next()?;
+    let mut lyrics = crate::api::Lyrics {
         source: "Анти-цензура".into(),
         ..Default::default()
-    })
+    };
+    if path.ends_with(".txt") {
+        lyrics.text = body
+            .trim()
+            .lines()
+            .map(|line| line.trim_end().to_owned())
+            .collect();
+    } else if path.ends_with(".lrc") {
+        lyrics.synced = crate::api::parse_lrc(body);
+    }
+    (!lyrics.synced.is_empty() || !lyrics.text.is_empty()).then_some(lyrics)
 }
 
 pub(crate) fn restore_album_with_mode(
@@ -89,7 +102,8 @@ pub(crate) fn restore_album_with_mode(
     let Some(album_id) = id(&album["id"]) else {
         return tracks;
     };
-    let order = catalog::album_order(&album_id.to_string())
+    let native_ids = native.iter().filter_map(|row| id(&row["id"])).collect();
+    let order = catalog::album_order(album_id, &native_ids)
         .unwrap_or_else(|| native.iter().filter_map(|row| id(&row["id"])).collect());
     let known: HashSet<u64> = tracks.iter().filter_map(|t| t.id.parse().ok()).collect();
     let mut rows: HashMap<u64, Value> = HashMap::new();
@@ -267,6 +281,19 @@ pub(super) fn resolve(
 mod tests {
     use super::*;
     #[test]
+    fn both_catalog_lyrics_formats_reach_the_player() {
+        let plain = parse_lyrics_file("song.txt?v=1", b"first\r\n\r\nlast\n").unwrap();
+        assert_eq!(plain.text, ["first", "", "last"]);
+        assert!(plain.synced.is_empty());
+        let timed =
+            parse_lyrics_file("song.lrc?v=2", b"[00:01.00]first\n[00:02.30]second").unwrap();
+        assert_eq!(timed.synced.len(), 2);
+        assert_eq!(timed.synced[0].to, Some(2.3));
+        assert!(parse_lyrics_file("song.txt", b"  \r\n").is_none());
+        assert!(parse_lyrics_file("song.lrc", b"bad data").is_none());
+    }
+
+    #[test]
     fn album_restores_only_known_recordings_in_release_order() {
         let album = serde_json::json!({
             "id": 24720439, "title": "test", "artists": [],
@@ -296,6 +323,8 @@ mod tests {
         let result = lyrics("25319594").unwrap();
         assert!(result.synced.len() > 40);
         assert!((result.synced[0].from - 7.5).abs() < 0.01);
+        let plain = lyrics("103807531").unwrap();
+        assert!(plain.text.len() > 30 && plain.synced.is_empty());
     }
 
     #[test]
