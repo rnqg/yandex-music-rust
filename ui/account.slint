@@ -693,7 +693,7 @@ export component LoginScreen inherits Rectangle {
                 if !App.login-retry: PillButton {
                     primary: App.login-code != "";
                     enabled: App.login-code != "";
-                    opacity: enabled ? 1 : 0.5;
+                    opacity: self.enabled ? 1 : 0.5;
                     text: T.t("Войти");
                     clicked => { App.login-submit(App.login-code); }
                 }

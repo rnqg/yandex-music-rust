@@ -49,6 +49,33 @@ jobs:
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc windows_memory_during_consecutive_streams -- --ignored --nocapture --test-threads=1
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Первый запуск без сохранённого аккаунта
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName UIAutomationClient
+          $profileDir = [IO.Directory]::CreateTempSubdirectory("music-profile-")
+          try {
+            $env:APPDATA = Join-Path $profileDir 'roaming'
+            $env:LOCALAPPDATA = Join-Path $profileDir 'local'
+            $app = Start-Process 'target/x86_64-pc-windows-msvc/release/music-rust.exe' -ArgumentList '--software-rendering' -PassThru
+            $names = 'Вход по коду', 'Код из браузера', 'Открыть Яндекс ID', 'Войти'
+            $deadline = [DateTime]::UtcNow.AddSeconds(90)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "Player exited with code $($app.ExitCode)" }
+              if ($app.MainWindowHandle -eq [IntPtr]::Zero) { continue }
+              $window = [Windows.Automation.AutomationElement]::FromHandle($app.MainWindowHandle)
+              $controls = $window.FindAll([Windows.Automation.TreeScope]::Descendants, [Windows.Automation.Condition]::TrueCondition)
+              $labels = @($controls | ForEach-Object { $_.Current.Name })
+              $missing = @($names | Where-Object { $_ -notin $labels })
+              if ($missing.Count -eq 0) { break }
+            } while ([DateTime]::UtcNow -lt $deadline)
+            if (!$window -or $missing.Count -gt 0) { throw "Sign-in screen missing: $missing" }
+          } finally {
+            if ($app -and !$app.HasExited) { $app.Kill(); $app.WaitForExit() }
+            Remove-Item -LiteralPath $profileDir.FullName -Recurse -Force
+          }
       - name: Переносимая сборка
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
