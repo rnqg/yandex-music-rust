@@ -58,7 +58,11 @@ jobs:
             $env:APPDATA = Join-Path $profileDir 'roaming'
             $env:LOCALAPPDATA = Join-Path $profileDir 'local'
             $app = Start-Process 'target/x86_64-pc-windows-msvc/release/music-rust.exe' -ArgumentList '--software-rendering' -PassThru
-            $names = 'Вход по коду', 'Код из браузера', 'Открыть Яндекс ID', 'Войти'
+            $names = if ($env:MUSIC_RUST_OAUTH_CLIENT_ID -and $env:MUSIC_RUST_OAUTH_CLIENT_SECRET) {
+              'Вход по коду', 'Открыть ya.ru/device', 'Скопировать код'
+            } else {
+              'Вход по коду', 'Получить новый код'
+            }
             $deadline = [DateTime]::UtcNow.AddSeconds(90)
             do {
               Start-Sleep -Milliseconds 500

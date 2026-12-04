@@ -1,56 +1,18 @@
 use crate::client::{OAUTH_BASE, OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET};
 use crate::{api::{Account, AccountError}, config::Config};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 
-const REDIRECT_URI: &str = "https://oauth.yandex.ru/verification_code";
+const SCOPE: &str = match option_env!("MUSIC_RUST_OAUTH_SCOPE") {
+    Some(scope) if !scope.is_empty() => scope,
+    _ => "music:api-public",
+};
 
-pub struct BrowserLogin {
-    verifier: String,
-}
-
-impl BrowserLogin {
-    pub fn new() -> Result<Self, String> {
-        let mut bytes = [0; 32];
-        getrandom::fill(&mut bytes).map_err(|_| "Не удалось начать вход. Попробуйте ещё раз.".to_string())?;
-        Ok(Self { verifier: URL_SAFE_NO_PAD.encode(bytes) })
-    }
-
-    pub fn url(&self, device: &str) -> reqwest::Url {
-        let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(self.verifier.as_bytes()));
-        let mut url = reqwest::Url::parse(&format!("{OAUTH_BASE}/authorize")).expect("OAuth URL");
-        url.query_pairs_mut().extend_pairs([
-            ("response_type", "code"),
-            ("client_id", OAUTH_CLIENT_ID),
-            ("redirect_uri", REDIRECT_URI),
-            ("code_challenge", &challenge),
-            ("code_challenge_method", "S256"),
-            ("device_id", device),
-            ("device_name", env!("APP_NAME")),
-        ]);
-        url
-    }
-
-    pub fn exchange(&self, code: &str) -> Result<Token, String> {
-        let code = code.trim();
-        if code.is_empty() || code.len() > 512 || !code.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err("Введите код со страницы Яндекс ID.".into());
-        }
-        let v = post(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", OAUTH_CLIENT_ID),
-            ("code", code),
-            ("code_verifier", &self.verifier),
-            ("redirect_uri", REDIRECT_URI),
-        ], "/token")?;
-        token_from(&v).ok_or_else(|| match v.get("error").and_then(Value::as_str) {
-            Some("invalid_grant" | "bad_verification_code") => "Код неверный или устарел. Получите новый в Яндекс ID.",
-            Some("access_denied") => "Вход отменён в Яндекс ID.",
-            _ => "Яндекс ID не выдал токен. Попробуйте войти ещё раз.",
-        }.to_string())
-    }
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    pub interval: u64,
+    pub expires_in: u64,
 }
 
 pub struct Token {
@@ -63,6 +25,12 @@ pub struct Token {
 pub enum RefreshError {
     Rejected,
     Unavailable(String),
+}
+
+pub enum Poll {
+    Pending,
+    Done(Token),
+    Failed(String),
 }
 
 fn client() -> reqwest::blocking::Client {
@@ -92,12 +60,36 @@ pub fn device_id() -> String {
     }
     let seed = format!("{:?}{}{}", std::time::SystemTime::now(), std::process::id(), crate::sys::hostname().unwrap_or_default());
     let id: String = {
-        use md5::Md5;
+        use md5::{Digest, Md5};
         Md5::digest(seed.as_bytes()).iter().map(|x| format!("{x:02x}")).collect()
     };
     let _ = std::fs::create_dir_all(crate::config::dir());
     let _ = std::fs::write(&path, &id);
     id
+}
+
+pub fn device_code() -> Result<DeviceCode, String> {
+    if !crate::client::oauth_configured() {
+        return Err("Для этой сборки не настроен доступ проекта к Яндекс Музыке".into());
+    }
+    let id = device_id();
+    let host = crate::sys::hostname().unwrap_or_else(|| "PC".into());
+    let name = format!("{} ({host})", env!("APP_NAME"));
+    let v = post(
+        &[("client_id", OAUTH_CLIENT_ID), ("device_id", &id), ("device_name", &name), ("scope", SCOPE)],
+        "/device/code",
+    )?;
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(String::from);
+    let n = |k: &str| v.get(k).and_then(|x| x.as_u64());
+    match (s("device_code"), s("user_code")) {
+        (Some(device_code), Some(user_code)) => Ok(DeviceCode {
+            device_code,
+            user_code,
+            interval: n("interval").unwrap_or(5).max(1),
+            expires_in: n("expires_in").unwrap_or(300),
+        }),
+        _ => Err(s("error_description").unwrap_or_else(|| "Яндекс не выдал код входа".into())),
+    }
 }
 
 fn token_from(v: &Value) -> Option<Token> {
@@ -106,6 +98,30 @@ fn token_from(v: &Value) -> Option<Token> {
         refresh: v.get("refresh_token").and_then(|x| x.as_str()).map(String::from),
         expires_in: v.get("expires_in").and_then(|x| x.as_u64()),
     })
+}
+
+pub fn poll(device_code: &str) -> Poll {
+    let v = match post(
+        &[
+            ("grant_type", "device_code"),
+            ("code", device_code),
+            ("client_id", OAUTH_CLIENT_ID),
+            ("client_secret", OAUTH_CLIENT_SECRET),
+        ],
+        "/token",
+    ) {
+        Ok(v) => v,
+        Err(_) => return Poll::Pending,
+    };
+    if let Some(t) = token_from(&v) {
+        return Poll::Done(t);
+    }
+    match v.get("error").and_then(|e| e.as_str()) {
+        Some("authorization_pending") | Some("slow_down") => Poll::Pending,
+        _ => Poll::Failed(
+            v.get("error_description").and_then(|e| e.as_str()).unwrap_or("вход не удался").to_string(),
+        ),
+    }
 }
 
 /// Отозвать токен на сервере. Яндекс отзывает только токены, выданные с device_id.
@@ -148,11 +164,7 @@ fn refresh(refresh_token: &str) -> Result<Token, RefreshError> {
 }
 
 pub fn restore_account(cfg: &mut Config) -> (bool, Result<Account, AccountError>) {
-    let check = |token: &str| crate::api::Api::new(token).account();
-    if !crate::client::oauth_configured() {
-        return (false, cfg.token.as_deref().ok_or(AccountError::Unauthorized).and_then(check));
-    }
-    prepare_account(cfg, crate::config::now_secs(), refresh, check)
+    prepare_account(cfg, crate::config::now_secs(), refresh, |token| crate::api::Api::new(token).account())
 }
 
 fn prepare_account(
@@ -190,24 +202,6 @@ fn accept_refresh(cfg: &mut Config, token: Token, now: u64) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn public_login_binds_the_code_to_this_attempt() {
-        let first = BrowserLogin::new().unwrap();
-        let other = BrowserLogin::new().unwrap();
-        assert_ne!(first.verifier, other.verifier);
-        assert_eq!(first.verifier.len(), 43);
-        let url = first.url("test-device");
-        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
-        assert_eq!(url.origin().ascii_serialization(), OAUTH_BASE);
-        assert_eq!(fields["client_id"], OAUTH_CLIENT_ID);
-        assert!(!fields["client_id"].is_empty());
-        assert_eq!(fields["redirect_uri"], REDIRECT_URI);
-        assert_eq!(fields["code_challenge_method"], "S256");
-        assert_eq!(fields["code_challenge"], URL_SAFE_NO_PAD.encode(Sha256::digest(first.verifier.as_bytes())));
-        assert!(!fields.contains_key("scope"));
-        assert!(!url.as_str().contains(&first.verifier));
-    }
 
     fn account() -> Account {
         Account { uid: "42".into(), login: "fixture".into(), has_plus: true }

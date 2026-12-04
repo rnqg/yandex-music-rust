@@ -1,7 +1,7 @@
 // Меню профиля (в стиле Яндекс ID), страница настроек и экран входа по коду.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, NavCircle, PillButton, MusicMark, Field } from "widgets.slint";
+import { Icons, Icon, Cover, NavCircle, PillButton, MusicMark } from "widgets.slint";
 import { T, App } from "state.slint";
 
 // Меню профиля — окно Яндекс ID оригинала (iframe yandex.ru/user-id): 320 в ширину,
@@ -601,6 +601,7 @@ export component LoginScreen inherits Rectangle {
     background: Theme.background-color-primary-enabled-basic;
     property <brush> ink: Theme.controls-color-primary-text-enabled-variant;
     property <brush> secondary: Theme.controls-color-primary-text-enabled;
+    property <bool> ready: !App.restoring-login && App.login-code != "";
     property <bool> failed: !App.restoring-login && App.login-error != "";
     TouchArea { }
 
@@ -646,57 +647,51 @@ export component LoginScreen inherits Rectangle {
             }
             Rectangle { height: 8px; }
             Text {
-                text: App.restoring-login ? T.t("Проверяем доступ к Яндекс Музыке…")
+                text: App.restoring-login ? T.t("Подключаем сохранённый аккаунт…")
                     : root.failed ? App.login-error
-                    : T.t("Откройте Яндекс ID в браузере и введите здесь полученный код.");
+                    : root.ready ? T.t("Введите этот код на ya.ru/device с компьютера или телефона.")
+                    : T.t("Получаем код у Яндекса…");
                 wrap: word-wrap;
                 font-size: Theme.font-size-label-m;
                 color: root.secondary;
             }
-            if !App.restoring-login: Rectangle { height: 20px; }
-            if !App.restoring-login && !App.login-retry: Rectangle {
-                height: 48px;
-                border-radius: Theme.radius-size-m;
+            if root.ready: Rectangle { height: 20px; }
+            if root.ready: Rectangle {
+                height: 72px;
+                border-radius: 12px;
                 background: Theme.controls-color-secondary-default-enabled;
                 Text {
-                    x: 14px;
-                    height: parent.height;
-                    vertical-alignment: center;
-                    visible: App.login-code == "";
-                    color: root.secondary;
-                    text: T.t("Код из браузера");
-                }
-                Field {
-                    x: 14px; width: parent.width - 28px; height: parent.height;
-                    single-line: true;
+                    text: App.login-code;
+                    font-family: "Menlo"; font-weight: 700;
+                    font-size: App.login-code.character-count > 10 ? 24px : 32px;
+                    horizontal-alignment: center;
                     vertical-alignment: center;
                     color: root.ink;
-                    font-size: Theme.font-size-label-m;
-                    accessible-label: T.t("Код из браузера");
-                    text <=> App.login-code;
-                    accepted => { App.login-submit(self.text); }
                 }
             }
-            if !App.restoring-login && !App.login-retry: Rectangle { height: 12px; }
-            if !App.restoring-login: HorizontalLayout {
+            if root.ready || root.failed: Rectangle { height: 20px; }
+            if root.ready || root.failed: HorizontalLayout {
                 alignment: start;
                 spacing: 8px;
-                if App.login-retry: PillButton {
-                    primary: true; text: T.t("Повторить");
-                    clicked => { App.login-start(); }
-                }
-                PillButton {
-                    primary: !App.login-retry && App.login-code == "";
-                    text: T.t("Открыть Яндекс ID");
+                if root.ready: PillButton {
+                    primary: true; text: T.t("Открыть ya.ru/device");
                     clicked => { App.login-open(); }
                 }
-                if !App.login-retry: PillButton {
-                    primary: App.login-code != "";
-                    enabled: App.login-code != "";
-                    opacity: self.enabled ? 1 : 0.5;
-                    text: T.t("Войти");
-                    clicked => { App.login-submit(App.login-code); }
+                if root.ready: PillButton {
+                    text: T.t("Скопировать код"); clicked => { App.login-copy(); }
                 }
+                if root.failed: PillButton {
+                    primary: true;
+                    text: App.login-retry ? T.t("Повторить") : T.t("Получить новый код");
+                    clicked => { App.login-start(); }
+                }
+            }
+            if root.ready: Rectangle { height: 16px; }
+            if root.ready: Text {
+                text: T.t("После подтверждения музыка откроется здесь.");
+                wrap: word-wrap;
+                font-size: Theme.font-size-label-s;
+                color: root.secondary;
             }
         }
     }

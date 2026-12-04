@@ -508,11 +508,11 @@ export global App {
     in property <bool> logged-out;
     in property <bool> restoring-login;
     in property <bool> login-retry;
-    in-out property <string> login-code;
+    in property <string> login-code;
     in property <string> login-error;
     callback login-start();
     callback login-open();
-    callback login-submit(string);
+    callback login-copy();
     callback account-action(string);
     in property <bool> unique-wave;
     in property <bool> crossfade;
