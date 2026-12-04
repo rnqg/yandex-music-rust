@@ -33,6 +33,7 @@ pub enum Data {
 }
 
 struct Slot {
+    lyrics_track: Option<Track>,
     data: Option<Result<Arc<Data>, String>>,
     loading: bool,
     refresh_again: bool,
@@ -86,7 +87,7 @@ pub fn listeners_word(n: u64) -> String {
     format!("{} в месяц", plural(n, "слушатель", "слушателя", "слушателей"))
 }
 
-fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
+fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>) -> Res<Data> {
     let (kind, arg) = key.split_once(':').unwrap_or((key, ""));
     match kind {
         "search" => {
@@ -146,7 +147,7 @@ fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
             }))
         }
         "playlists" => api.playlists(uid).map(Data::Playlists),
-        "lyrics" => api.lyrics(arg).map(Data::Lyrics),
+        "lyrics" => api.lyrics(track.ok_or("нет метаданных трека")?).map(Data::Lyrics),
         "collection" => api.collection(uid).map(Data::Collection),
         "history" => crate::history::load(api).map(Data::History),
         "skeleton" => {
@@ -181,13 +182,17 @@ impl Net {
 
     /// None — ещё грузится.
     pub fn get(&self, key: &str) -> Option<Result<Arc<Data>, String>> {
+        self.get_with_track(key, None)
+    }
+
+    pub fn get_with_track(&self, key: &str, track: Option<&Track>) -> Option<Result<Arc<Data>, String>> {
         let mut st = self.store.lock().unwrap();
         let cache_key = Self::cache_key(key);
         if let Some(s) = st.get_mut(cache_key.as_ref()) {
             s.at = Instant::now();
             return s.data.clone();
         }
-        st.insert(cache_key.to_string(), Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
+        st.insert(cache_key.to_string(), Slot { lyrics_track: track.cloned(), data: None, loading: true, refresh_again: false, at: Instant::now() });
         if st.len() > 80 {
             let oldest = st.iter().filter(|(_, s)| !s.loading).min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone());
             if let Some(k) = oldest {
@@ -195,7 +200,7 @@ impl Net {
             }
         }
         drop(st);
-        self.load(key, cache_key.into_owned());
+        self.load(key, cache_key.into_owned(), track.cloned());
         None
     }
 
@@ -211,24 +216,24 @@ impl Net {
     pub fn refresh(&self, key: &str) {
         let mut st = self.store.lock().unwrap();
         let cache_key = Self::cache_key(key);
-        match st.get_mut(cache_key.as_ref()) {
+        let track = match st.get_mut(cache_key.as_ref()) {
             Some(s) if s.loading => { s.refresh_again = true; return; }
-            Some(s) => s.loading = true,
+            Some(s) => { s.loading = true; s.lyrics_track.clone() }
             None => return,
-        }
+        };
         drop(st);
-        self.load(key, cache_key.into_owned());
+        self.load(key, cache_key.into_owned(), track);
     }
 
-    fn load(&self, key: &str, cache_key: String) {
+    fn load(&self, key: &str, cache_key: String, track: Option<Track>) {
         let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
         std::thread::spawn(move || loop {
-            let res = fetch(&api, &uid, &key).map(Arc::new);
+            let res = fetch(&api, &uid, &key, track.as_ref()).map(Arc::new);
             if let Err(e) = &res {
                 log(format!("{key}: {e}"));
             }
             let mut st = store.lock().unwrap();
-            let slot = st.entry(cache_key.clone()).or_insert(Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
+            let Some(slot) = st.get_mut(&cache_key) else { return };
             match (&slot.data, res) {
                 (Some(Ok(_)), Err(_)) => {}
                 (_, res) => slot.data = Some(res),

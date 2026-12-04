@@ -3986,7 +3986,7 @@ impl Ctx {
         let Some(t) = self.player.state().track else { return };
         let Some(net) = self.st.borrow().net.clone() else { return };
         let key = format!("lyrics:{}", t.id);
-        match net.get(&key) {
+        match net.get_with_track(&key, Some(&t)) {
             None => app.set_lyrics_loading(true),
             Some(res) => {
                 app.set_lyrics_loading(false);

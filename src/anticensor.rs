@@ -32,28 +32,89 @@ pub(crate) fn invalidate() {
 }
 
 pub(crate) fn has_lyrics(track: &crate::api::Track) -> bool {
-    track.lyrics || (enabled() && catalog::lyrics_url(&track.id).is_some())
+    track.lyrics
+        || (enabled()
+            && (catalog::lyrics_url(&track.id).is_some()
+                || !track.title.is_empty()
+                    && !track.artists.is_empty()
+                    && !track.album_title.is_empty()
+                    && track.duration_ms > 0))
 }
 
 pub(crate) fn lyrics(track: &str) -> Option<crate::api::Lyrics> {
-    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
     if !enabled() {
         return None;
     }
     let url = catalog::lyrics_url(track)?;
-    let http = HTTP
-        .get_or_init(|| {
-            Client::builder()
-                .https_only(true)
-                .redirect(reqwest::redirect::Policy::none())
-                .timeout(Duration::from_secs(3))
-                .build()
-                .ok()
-        })
-        .as_ref()?;
+    let http = lyrics_client()?;
     let response = http.get(&url).send().ok()?.error_for_status().ok()?;
     let bytes = catalog::read_bounded(response, 512 * 1024).ok()?;
     parse_lyrics_file(&url, &bytes)
+}
+
+fn lyrics_client() -> Option<&'static Client> {
+    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
+    HTTP.get_or_init(|| {
+        Client::builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(concat!(
+                "music-rust/",
+                env!("CARGO_PKG_VERSION"),
+                " (",
+                env!("CARGO_PKG_REPOSITORY"),
+                ")"
+            ))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .ok()
+    })
+    .as_ref()
+}
+
+pub(crate) fn public_lyrics(track: &crate::api::Track) -> Option<crate::api::Lyrics> {
+    if !enabled() || track.album_title.is_empty() || track.duration_ms == 0 {
+        return None;
+    }
+    let title = if track.version.is_empty() {
+        track.title.clone()
+    } else {
+        format!("{} ({})", track.title, track.version)
+    };
+    let duration = (track.duration_ms as f64 / 1000.0).round();
+    let response = lyrics_client()?
+        .get("https://lrclib.net/api/get")
+        .query(&[
+            ("artist_name", track.artists.as_str()),
+            ("track_name", title.as_str()),
+            ("album_name", track.album_title.as_str()),
+            ("duration", &duration.to_string()),
+        ])
+        .send()
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let data: serde_json::Value =
+        serde_json::from_slice(&catalog::read_bounded(response, 1024 * 1024).ok()?).ok()?;
+    let matches = |field: &str, value: &str| {
+        data[field]
+            .as_str()
+            .is_some_and(|s| s.trim().to_lowercase() == value.trim().to_lowercase())
+    };
+    if !matches("artistName", &track.artists)
+        || !matches("trackName", &title)
+        || !matches("albumName", &track.album_title)
+        || data["instrumental"].as_bool() == Some(true)
+        || (data["duration"].as_f64()? - duration).abs() > 2.0
+    {
+        return None;
+    }
+    let mut lyrics = data["syncedLyrics"]
+        .as_str()
+        .and_then(|s| parse_lyrics_file("song.lrc", s.as_bytes()))
+        .or_else(|| parse_lyrics_file("song.txt", data["plainLyrics"].as_str()?.as_bytes()))?;
+    lyrics.source = "LRCLIB".to_owned();
+    Some(lyrics)
 }
 
 fn parse_lyrics_file(url: &str, bytes: &[u8]) -> Option<crate::api::Lyrics> {
@@ -320,11 +381,32 @@ mod tests {
     #[test]
     #[ignore = "reads the public synchronized lyrics file"]
     fn public_anacondaz_lyrics_have_timestamps() {
-        let result = lyrics("25319594").unwrap();
+        let track = crate::api::parse_track(
+            &serde_json::json!({"id": "25319594", "title": "Мама, я люблю"}),
+        )
+        .unwrap();
+        assert!(!track.lyrics && has_lyrics(&track));
+        let result = crate::api::Api::new("").lyrics(&track).unwrap();
         assert!(result.synced.len() > 40);
         assert!((result.synced[0].from - 7.5).abs() < 0.01);
-        let plain = lyrics("103807531").unwrap();
+        let plain_track =
+            crate::api::parse_track(&serde_json::json!({"id":"103807531","title":"fixture"}))
+                .unwrap();
+        let plain = crate::api::Api::new("").lyrics(&plain_track).unwrap();
         assert!(plain.text.len() > 30 && plain.synced.is_empty());
+    }
+
+    #[test]
+    #[ignore = "queries public LRCLIB metadata"]
+    fn public_lyrics_match_the_exact_edition() {
+        let track = crate::api::parse_track(&serde_json::json!({
+            "id": "0", "title": "Мама, Я Люблю", "artists": [{"id":"1","name":"Anacondaz"}],
+            "albums": [{"id":"1","title":"Мама, Я Люблю"}], "durationMs":225000
+        }))
+        .unwrap();
+        let result = crate::api::Api::new("").lyrics(&track).unwrap();
+        assert_eq!(result.source, "LRCLIB");
+        assert!(!result.synced.is_empty());
     }
 
     #[test]

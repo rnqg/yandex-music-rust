@@ -277,12 +277,17 @@ fn active() -> &'static RwLock<Catalog> {
     })
 }
 
+impl Catalog {
+    fn recordings(&self, id: u64) -> Option<&Vec<Recording>> {
+        self.audio
+            .get(&id)
+            .or_else(|| self.audio.get(self.aliases.get(&id)?))
+    }
+}
+
 pub(super) fn lookup(track: &str) -> Vec<Recording> {
-    let id = track
-        .split(':')
-        .next()
-        .and_then(|id| id.parse::<u64>().ok());
-    id.and_then(|id| active().read().unwrap().audio.get(&id).cloned())
+    let id = track.split(':').next().and_then(|id| id.parse().ok());
+    id.and_then(|id| active().read().unwrap().recordings(id).cloned())
         .unwrap_or_default()
 }
 
@@ -333,7 +338,7 @@ pub(super) fn album_order(id: u64, native: &std::collections::HashSet<u64>) -> O
 
 pub(super) fn album_patch(id: u64) -> Option<(Value, u32)> {
     let catalog = active().read().unwrap();
-    let audio = catalog.audio.get(&id)?;
+    let audio = catalog.recordings(id)?;
     let duration = audio
         .iter()
         .map(|r| r.duration_ms)

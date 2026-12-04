@@ -1966,8 +1966,18 @@ impl Api {
         Ok(v.pointer("/cover/uri").and_then(|u| u.as_str()).unwrap_or("").to_string())
     }
 
-    pub fn lyrics(&self, track_id: &str) -> Res<Lyrics> {
-        if let Some(lyrics) = crate::anticensor::lyrics(track_id) { return Ok(lyrics); }
+    pub fn lyrics(&self, track: &Track) -> Res<Lyrics> {
+        if let Some(lyrics) = crate::anticensor::lyrics(&track.id) { return Ok(lyrics); }
+        let result = if track.lyrics || !crate::anticensor::enabled() { self.service_lyrics(&track.id) } else { Ok(Lyrics::default()) };
+        if let Ok(lyrics) = &result {
+            if lyrics.synced.is_empty() && lyrics.text.iter().all(|line| line.trim().is_empty()) {
+                if let Some(fallback) = crate::anticensor::public_lyrics(track) { return Ok(fallback); }
+            }
+        }
+        result
+    }
+
+    fn service_lyrics(&self, track_id: &str) -> Res<Lyrics> {
         let mut out = Lyrics::default();
         for format in ["LRC", "TEXT"] {
             let ts = now().as_secs().to_string();
