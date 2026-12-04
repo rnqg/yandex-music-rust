@@ -48,6 +48,12 @@ impl Decoder {
         Ok(source)
     }
 
+    pub(crate) fn use_duration_hint(&mut self, millis: u32) {
+        if self.duration.is_none() && millis > 0 {
+            self.duration = Some(Duration::from_millis(u64::from(millis)));
+        }
+    }
+
     pub(crate) fn match_tempo(mut self, tempo: crate::crossfade::tempo::Tempo) -> Option<Self> {
         if self.channels > 2 || !(8_000..=96_000).contains(&self.rate) { return None; }
         let channels = usize::from(self.channels);

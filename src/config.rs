@@ -35,6 +35,7 @@ pub struct Config {
     pub quality: u8,
     pub crossfade: bool,
     pub crossfade_seconds: u8,
+    pub anticensor: bool,
     pub eq_on: bool,
     pub eq_preset: usize,
     pub eq_preamp: f32,
@@ -92,6 +93,7 @@ impl Default for Config {
             quality: 0,
             crossfade: false,
             crossfade_seconds: 6,
+            anticensor: true,
             eq_on: false,
             eq_preset: 1,
             eq_preamp: 1.0,
@@ -157,6 +159,16 @@ pub fn cache_dir() -> PathBuf {
 }
 
 impl Config {
+    #[cfg(test)]
+    pub(crate) fn test_session(token: Option<&str>, refresh: &str, expires: Option<u64>) -> Self {
+        Self {
+            token: token.map(str::to_owned),
+            refresh_token: Some(refresh.into()),
+            token_expires: expires,
+            ..Default::default()
+        }
+    }
+
     pub fn load_settings() -> Self {
         std::fs::read_to_string(dir().join("config.json"))
             .ok()

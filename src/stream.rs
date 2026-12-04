@@ -4,7 +4,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 #[cfg(target_os = "macos")]
 use std::{fs::File, os::unix::fs::FileExt};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Сколько ждать следующих байтов, прежде чем считать загрузку оборвавшейся.
 const STALL: Duration = Duration::from_secs(30);
@@ -86,6 +86,7 @@ impl Storage {
 
 #[derive(Default)]
 struct State {
+    probe_until: Option<Instant>,
     data: Storage,
     len: Option<u64>,
     done: bool,
@@ -94,6 +95,7 @@ struct State {
 
 #[derive(Default)]
 pub struct Buf {
+    pub replacement: bool,
     state: Mutex<State>,
     cv: Condvar,
 }
@@ -101,10 +103,11 @@ pub struct Buf {
 impl Buf {
     /// Качает ответ в фоне. Если буфер больше никому не нужен (трек пропустили), загрузка
     /// останавливается.
-    pub fn download(mut resp: reqwest::blocking::Response) -> Arc<Buf> {
-        let buf = Arc::new(Buf::default());
+    pub fn download(mut resp: reqwest::blocking::Response, probe_until: Option<Instant>) -> Arc<Buf> {
+        let buf = Arc::new(Buf { replacement: probe_until.is_some(), ..Default::default() });
         {
             let mut st = buf.state.lock().unwrap();
+            st.probe_until = probe_until;
             st.len = resp.content_length();
             st.data = Storage::with_length(st.len);
         }
@@ -139,8 +142,16 @@ impl Buf {
 
     #[cfg(all(test, target_os = "macos"))]
     pub(crate) fn completed_bytes(bytes: Vec<u8>) -> Arc<Self> {
-        let state = State { len: Some(bytes.len() as u64), done: true, data: Storage::Memory(bytes), err: None };
-        Arc::new(Self { state: Mutex::new(state), cv: Condvar::new() })
+        let state = State { len: Some(bytes.len() as u64), done: true, data: Storage::Memory(bytes), ..Default::default() };
+        Arc::new(Self { state: Mutex::new(state), ..Default::default() })
+    }
+
+    pub fn finish_probe(&self) {
+        self.state.lock().unwrap().probe_until = None;
+    }
+
+    pub fn failed(&self) -> bool {
+        self.state.lock().unwrap().err.is_some()
     }
 
     pub fn complete(&self) -> bool {
@@ -156,7 +167,8 @@ impl Buf {
     fn wait_past(&self, pos: u64) -> io::Result<MutexGuard<'_, State>> {
         let mut st = self.state.lock().unwrap();
         while st.data.len() <= pos && !st.done {
-            let (next, t) = self.cv.wait_timeout(st, STALL).unwrap();
+            let timeout = st.probe_until.map_or(STALL, |end| end.saturating_duration_since(Instant::now()));
+            let (next, t) = self.cv.wait_timeout(st, timeout).unwrap();
             st = next;
             if t.timed_out() && st.data.len() <= pos && !st.done {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "трек перестал загружаться"));

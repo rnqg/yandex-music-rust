@@ -1208,7 +1208,7 @@ fn results<T>(v: &Value, key: &str, f: fn(&Value) -> Option<T>) -> Vec<T> {
 
 /// LRC как у оригинала: берётся первая метка строки, конец строки — метка следующей
 /// (в том числе пустой `[мм:сс.сс]` без текста), у последней конца может не быть.
-fn parse_lrc(text: &str) -> Vec<SyncLine> {
+pub(crate) fn parse_lrc(text: &str) -> Vec<SyncLine> {
     fn stamp(line: &str) -> Option<(f32, &str)> {
         let rest = line.trim_start().strip_prefix('[')?;
         let end = rest.find(']')?;
@@ -1860,11 +1860,14 @@ impl Api {
     pub fn album(&self, id: &str) -> Res<(Album, Vec<Track>)> {
         let v = self.get(&format!("/albums/{id}/with-tracks"), &[])?;
         let album = parse_album(&v).ok_or("нет данных об альбоме")?;
-        let tracks = v
-            .get("volumes")
-            .and_then(|x| x.as_array())
-            .map(|vols| vols.iter().filter_map(|d| d.as_array()).flatten().filter_map(parse_track).collect())
-            .unwrap_or_default();
+        let tracks = crate::anticensor::restore_album_with_mode(&v, crate::anticensor::enabled(), |ids| {
+            let mut rows = Vec::new();
+            for chunk in ids.chunks(250) {
+                let request = self.req(Method::POST, "/tracks").form(&[("track-ids", chunk.join(","))]);
+                if let Ok(Value::Array(batch)) = self.send(request) { rows.extend(batch); }
+            }
+            rows
+        });
         Ok((album, tracks))
     }
 
@@ -1964,6 +1967,7 @@ impl Api {
     }
 
     pub fn lyrics(&self, track_id: &str) -> Res<Lyrics> {
+        if let Some(lyrics) = crate::anticensor::lyrics(track_id) { return Ok(lyrics); }
         let mut out = Lyrics::default();
         for format in ["LRC", "TEXT"] {
             let ts = now().as_secs().to_string();

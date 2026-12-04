@@ -71,6 +71,9 @@ pub fn device_id() -> String {
 }
 
 pub fn device_code() -> Result<DeviceCode, String> {
+    if !crate::client::access_configured() {
+        return Err("Для этой сборки не настроен доступ проекта к Яндекс Музыке".into());
+    }
     let id = device_id();
     let host = crate::sys::hostname().unwrap_or_else(|| "PC".into());
     // Это имя Яндекс показывает при вводе кода и в списке устройств аккаунта.
@@ -208,10 +211,7 @@ mod tests {
 
     #[test]
     fn expired_access_is_replaced_before_checking_account() {
-        let mut cfg = Config::default();
-        cfg.token = Some("expired".into());
-        cfg.refresh_token = Some("saved-refresh".into());
-        cfg.token_expires = Some(10);
+        let mut cfg = Config::test_session(Some("expired"), "saved-refresh", Some(10));
         let (changed, result) = prepare_account(&mut cfg, 20, |key| {
             assert_eq!(key, "saved-refresh");
             Ok(renewed(Some("rotated-refresh")))
@@ -228,9 +228,7 @@ mod tests {
 
     #[test]
     fn unauthorized_access_without_expiration_renews_once() {
-        let mut cfg = Config::default();
-        cfg.token = Some("expired".into());
-        cfg.refresh_token = Some("saved-refresh".into());
+        let mut cfg = Config::test_session(Some("expired"), "saved-refresh", None);
         let attempts = std::cell::Cell::new(0);
         let (changed, result) = prepare_account(&mut cfg, 20, |_| {
             attempts.set(attempts.get() + 1);
@@ -245,8 +243,7 @@ mod tests {
 
     #[test]
     fn temporary_refresh_error_preserves_saved_login_for_retry() {
-        let mut cfg = Config::default();
-        cfg.refresh_token = Some("saved-refresh".into());
+        let mut cfg = Config::test_session(None, "saved-refresh", None);
         let (changed, result) = prepare_account(&mut cfg, 20, |_| {
             Err(RefreshError::Unavailable("offline".into()))
         }, |_| panic!("there is no access token"));
@@ -257,10 +254,7 @@ mod tests {
 
     #[test]
     fn rejected_refresh_can_fall_back_to_current_access() {
-        let mut cfg = Config::default();
-        cfg.token = Some("valid".into());
-        cfg.refresh_token = Some("revoked-refresh".into());
-        cfg.token_expires = Some(60);
+        let mut cfg = Config::test_session(Some("valid"), "revoked-refresh", Some(60));
         let (changed, result) = prepare_account(&mut cfg, 20, |_| Err(RefreshError::Rejected), |key| {
             assert_eq!(key, "valid");
             Ok(account())

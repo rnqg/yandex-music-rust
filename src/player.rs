@@ -130,6 +130,8 @@ pub enum Cmd {
     Enqueue { track: Track, next: bool },
     /// Переключатель «Треки 18+».
     AllowExplicit(bool),
+    Anticensor(bool),
+    CatalogUpdated,
     Rules(crate::playback_rules::PlaybackRules),
 }
 
@@ -138,8 +140,8 @@ enum Msg {
     Likes(Res<Vec<String>>),
     Batch { res: Res<Batch>, replace: bool, gen: u64 },
     WaveFilters { source: Source, res: Res<Batch>, gen: u64, finish: WaveFilterResult },
-    Audio { gen: u64, res: Res<Audio> },
-    Prefetch { id: String, res: Res<Audio> },
+    Audio { gen: u64, res: Res<Audio>, cue: f32 },
+    Prefetch { id: String, revision: u64, res: Res<Audio> },
     Error(String),
 }
 
@@ -438,9 +440,13 @@ fn open_output() -> Result<(OutputStream, rodio::OutputStreamHandle), rodio::Str
     OutputStream::try_default()
 }
 
-fn load_track(api: &Api, t: &Track) -> Res<Audio> {
+fn load_track(api: &Api, t: &Track, enabled: bool, budget: Duration) -> Res<Audio> {
+    crate::anticensor::resolve(&t.id, enabled && crate::api::allow_explicit(), budget, || load_original(api, t))
+}
+
+fn load_original(api: &Api, t: &Track) -> Res<Audio> {
     let url = api.stream_url(&t.id)?;
-    let buf = Buf::download(api.open(&url)?);
+    let buf = Buf::download(api.open(&url)?, None);
     let dec = Decoder::new(buf.reader()).map_err(|e| format!("не удалось декодировать: {e}"))?;
     Ok((buf, dec))
 }
@@ -549,6 +555,8 @@ struct Engine {
     shuffle: bool,
     prefetch: Option<(String, Audio)>,
     prefetching: Option<String>,
+    prefetch_revision: u64,
+    anticensor: bool,
     errors_in_row: u32,
     was_playing: bool,
 }
@@ -620,6 +628,8 @@ impl Engine {
             shuffle: false,
             prefetch: None,
             prefetching: None,
+            prefetch_revision: 0,
+            anticensor: true,
             errors_in_row: 0,
             was_playing: false,
         }
@@ -963,6 +973,7 @@ impl Engine {
         self.queue.clear();
         self.prefetch = None;
         self.prefetching = None;
+        self.prefetch_revision += 1;
         self.fetching = false;
         self.batch_gen += 1;
         self.retry_at = None;
@@ -1045,6 +1056,11 @@ impl Engine {
         }
         if self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty)
             || self.overlap.as_ref().is_some_and(|o| o.sink.get_pos() >= o.duration)) {
+            if self.current_buf.as_ref().is_some_and(|buf| buf.replacement && buf.failed()) && self.overlap.is_none() {
+                let position = self.sh().position;
+                self.restart_original(position);
+                return;
+            }
             if self.repeat == Repeat::One && self.current_buf.is_some() {
                 if let Some(l) = &mut self.listen {
                     l.repeated = true;
@@ -1118,27 +1134,30 @@ impl Engine {
                     self.on_batch(batch, true);
                 }));
             }
-            Msg::Audio { gen, res } => {
+            Msg::Audio { gen, res, cue } => {
                 if gen == self.gen {
                     match res {
-                        Ok(b) => self.play_loaded(b),
+                        Ok(b) => {
+                            self.song_cue = cue;
+                            self.play_loaded(b);
+                        }
                         Err(e) => self.on_load_error(e),
                     }
                 }
             }
-            Msg::Prefetch { id, res } => {
-                if self.prefetching.as_deref() == Some(id.as_str()) {
-                    self.prefetching = None;
-                }
+            Msg::Prefetch { id, revision, res } => {
+                if revision != self.prefetch_revision || self.prefetching.as_deref() != Some(id.as_str()) { return; }
+                self.prefetching = None;
                 let waiting = !self.loaded && self.current.as_ref().map(|t| t.id == id).unwrap_or(false);
                 match res {
                     Ok(b) if waiting => self.play_loaded(b),
+                    Ok((buf, _)) if buf.replacement && !(self.anticensor && crate::api::allow_explicit()) => {}
                     Ok(b) if self.queue.front().is_some_and(|t| t.id == id) => self.prefetch = Some((id, b)),
                     Ok(_) => {}
                     Err(e) => {
                         log(format!("prefetch {id}: {e}"));
                         if waiting {
-                            self.start_download();
+                            self.download_current(None);
                         }
                     }
                 }
@@ -1323,6 +1342,20 @@ impl Engine {
                     self.fetch_batch();
                 }
                 if skip { self.advance(End::Skip); }
+            }
+            Cmd::Anticensor(enabled) => {
+                if self.anticensor != enabled {
+                    self.anticensor = enabled;
+                    self.reset_replacements(false);
+                }
+            }
+            Cmd::CatalogUpdated => {
+                if self.loaded && self.overlap.is_none() {
+                    self.prefetch = None;
+                    self.prefetching = None;
+                    self.prefetch_revision += 1;
+                    self.mix_probe = None;
+                }
             }
             Cmd::AllowExplicit(allow) => self.set_allow_explicit(allow),
             Cmd::Shuffle(on) => {
@@ -1584,6 +1617,7 @@ impl Engine {
         if wave {
             self.queue.retain(|t| t.batch_id.is_empty());
         }
+        self.reset_replacements(skip_current);
         if !allow {
             if self.blocked_list() {
                 if skip_current {
@@ -1614,6 +1648,21 @@ impl Engine {
         }
         if wave {
             self.fetch_batch();
+        }
+    }
+
+    fn reset_replacements(&mut self, skip_current: bool) {
+        self.cancel_overlap();
+        self.mix_probe = None;
+        self.prefetch = None;
+        self.prefetching = None;
+        self.prefetch_revision += 1;
+        if skip_current { return; }
+        if !self.loaded && self.current.is_some() {
+            self.gen += 1;
+            self.download_current(None);
+        } else if !(self.anticensor && crate::api::allow_explicit()) && self.current_buf.as_ref().is_some_and(|buf| buf.replacement) {
+            self.restart_original(self.pos());
         }
     }
 
@@ -1799,10 +1848,15 @@ impl Engine {
                     self.fade = overlap.control;
                     self.fade.reset();
                     self.media_seconds = overlap.media_seconds;
+                    let replacement = overlap.buffer.replacement;
                     self.current_buf = Some(overlap.buffer);
                     self.loaded = true;
                     self.errors_in_row = 0;
-                    self.sh().loading = false;
+                    {
+                        let mut state = self.sh();
+                        state.loading = false;
+                        if replacement && self.media_seconds > 0.0 { state.duration = self.media_seconds; }
+                    }
                     let elapsed = self.sink().map_or(0.0, |sink| sink.get_pos().as_secs_f32());
                     if let Some(listen) = &mut self.listen {
                         listen.played = f64::from(elapsed);
@@ -1822,16 +1876,41 @@ impl Engine {
         if self.prefetching.as_deref() == Some(t.id.as_str()) {
             return;
         }
-        self.start_download();
+        self.download_current(None);
     }
 
-    fn start_download(&mut self) {
+    fn restart_original(&mut self, position: f32) {
+        self.stop_audio();
+        if let Some(listen) = &mut self.listen { listen.stop(); }
+        self.current_buf = None;
+        self.gen += 1;
+        self.sh().loading = true;
+        self.download_current(Some(position));
+    }
+
+    fn download_current(&self, resume: Option<f32>) {
         let (Some(api), Some(t)) = (self.api.clone(), self.current.clone()) else { return };
         let gen = self.gen;
+        let enabled = self.anticensor;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = load_track(&api, &t);
-            let _ = tx.send(Msg::Audio { gen, res });
+            let mut cue = 0.0;
+            let res = if let Some(pos) = resume {
+                load_original(&api, &t).and_then(|(buf, mut decoder)| {
+                    if pos > 0.0 {
+                        let end = decoder.total_duration().map_or(pos, |d| (d.as_secs_f32() - 0.05).max(0.0));
+                        cue = pos.min(end);
+                        if decoder.try_seek(Duration::from_secs_f32(cue)).is_err() {
+                            cue = 0.0;
+                            decoder = Decoder::new(buf.reader()).map_err(|e| e.to_string())?;
+                        }
+                    }
+                    Ok((buf, decoder))
+                })
+            } else {
+                load_track(&api, &t, enabled, Duration::from_secs(2))
+            };
+            let _ = tx.send(Msg::Audio { gen, res, cue });
         });
     }
 
@@ -1911,14 +1990,20 @@ impl Engine {
         }
         let Some(api) = self.api.clone() else { return };
         self.prefetching = Some(next.id.clone());
+        let enabled = self.anticensor;
+        let revision = self.prefetch_revision;
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let res = load_track(&api, &next);
-            let _ = tx.send(Msg::Prefetch { id: next.id, res });
+            let res = load_track(&api, &next, enabled, Duration::from_secs(4));
+            let _ = tx.send(Msg::Prefetch { id: next.id, revision, res });
         });
     }
 
     fn play_loaded(&mut self, (buf, src): Audio) {
+        if buf.replacement && !(self.anticensor && crate::api::allow_explicit()) {
+            self.restart_original(0.0);
+            return;
+        }
         self.media_seconds = src.total_duration().map(|d| d.as_secs_f32()).unwrap_or_default();
         let Some(t) = self.current.clone() else { return };
         if !self.ensure_audio() {
@@ -1939,11 +2024,16 @@ impl Engine {
                 sink.play()
             }
         }
+        let replacement = buf.replacement;
         self.current_buf = Some(buf);
         self.loaded = true;
         self.held_pos = None;
         self.errors_in_row = 0;
-        self.sh().loading = false;
+        {
+            let mut state = self.sh();
+            state.loading = false;
+            state.duration = if replacement && self.media_seconds > 0.0 { self.media_seconds } else { t.duration_ms as f32 / 1000.0 };
+        }
         if let Some(l) = self.listen.as_mut().filter(|_| !paused) {
             l.go();
         }
@@ -2074,7 +2164,7 @@ mod tests {
             let found = api.search(&format!("{artist} {title}"), "track").expect("catalog search failed");
             let t = found.tracks.into_iter().find(|t| t.title.eq_ignore_ascii_case(title)
                 && t.artist_list.iter().any(|a| a.name.eq_ignore_ascii_case(artist))).expect("exact track missing");
-            let (buf, decoder) = load_track(&api, &t).expect("playback unavailable");
+            let (buf, decoder) = load_track(&api, &t, true, Duration::from_secs(2)).expect("playback unavailable");
             let duration = decoder.total_duration().map(|d| d.as_secs_f32()).unwrap_or(t.duration_ms as f32 / 1000.0);
             let deadline = Instant::now() + Duration::from_secs(45);
             while !buf.complete() {

@@ -397,6 +397,28 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.controls-color-primary-text-enabled-variant;
                 }
                 SettingItem {
+                    title: T.t("Анти-цензура");
+                    desc: App.allow-explicit ? T.t("Включать версию без цензуры, если она есть") : T.t("Для замены включите «Треки 18+» в профиле");
+                    toggle: true;
+                    on: App.anticensor;
+                    clicked => { App.setting("anticensor"); }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    PillButton {
+                        text: App.catalog-updating ? T.t("Обновление…") : T.t("Обновить каталог");
+                        height: 32px;
+                        clicked => { App.setting("update-catalog"); }
+                    }
+                    Text {
+                        text: T.t("Треков в каталоге") + " · " + App.catalog-count;
+                        vertical-alignment: center;
+                        color: Theme.controls-color-primary-text-enabled;
+                        font-size: 13px;
+                    }
+                }
+                SettingItem {
                     title: T.t("Без повторов в Моей волне");
                     desc: T.t("Один и тот же трек может вернуться через 24 часа");
                     toggle: true;

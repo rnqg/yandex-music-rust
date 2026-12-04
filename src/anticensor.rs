@@ -1,0 +1,362 @@
+mod catalog;
+
+use crate::{audio_decoder::Decoder, stream::Buf};
+use reqwest::blocking::Client;
+use std::sync::{mpsc, Arc, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+pub(crate) use catalog::{count, refresh};
+use catalog::{lookup, Recording};
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static REVISION: AtomicUsize = AtomicUsize::new(1);
+
+pub(crate) fn set_enabled(enabled: bool) {
+    if ENABLED.swap(enabled, Ordering::Relaxed) != enabled {
+        invalidate();
+    }
+}
+
+pub(crate) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed) && crate::api::allow_explicit()
+}
+
+pub(crate) fn revision() -> usize {
+    REVISION.load(Ordering::Relaxed)
+}
+
+pub(crate) fn invalidate() {
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn has_lyrics(track: &crate::api::Track) -> bool {
+    track.lyrics || (enabled() && catalog::lyrics_url(&track.id).is_some())
+}
+
+pub(crate) fn lyrics(track: &str) -> Option<crate::api::Lyrics> {
+    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
+    if !enabled() {
+        return None;
+    }
+    let url = catalog::lyrics_url(track)?;
+    let http = HTTP
+        .get_or_init(|| {
+            Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(3))
+                .build()
+                .ok()
+        })
+        .as_ref()?;
+    let response = http.get(url).send().ok()?.error_for_status().ok()?;
+    let bytes = catalog::read_bounded(response, 512 * 1024).ok()?;
+    let text = std::str::from_utf8(&bytes)
+        .ok()?
+        .trim_start_matches('\u{feff}');
+    let synced = crate::api::parse_lrc(text);
+    (!synced.is_empty()).then(|| crate::api::Lyrics {
+        synced,
+        source: "Анти-цензура".into(),
+        ..Default::default()
+    })
+}
+
+pub(crate) fn restore_album_with_mode(
+    album: &serde_json::Value,
+    enabled: bool,
+    fetch: impl FnOnce(&[String]) -> Vec<serde_json::Value>,
+) -> Vec<crate::api::Track> {
+    use serde_json::{json, Value};
+    use std::collections::{HashMap, HashSet};
+    let native: Vec<&Value> = album["volumes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_array)
+        .flatten()
+        .collect();
+    let tracks: Vec<_> = native
+        .iter()
+        .filter_map(|row| crate::api::parse_track(row))
+        .collect();
+    if !enabled {
+        return tracks;
+    }
+    let id = |v: &Value| v.as_u64().or_else(|| v.as_str()?.parse().ok());
+    let Some(album_id) = id(&album["id"]) else {
+        return tracks;
+    };
+    let order = catalog::album_order(&album_id.to_string())
+        .unwrap_or_else(|| native.iter().filter_map(|row| id(&row["id"])).collect());
+    let known: HashSet<u64> = tracks.iter().filter_map(|t| t.id.parse().ok()).collect();
+    let mut rows: HashMap<u64, Value> = HashMap::new();
+    let mut fetch_ids = Vec::new();
+    for &track_id in &order {
+        if known.contains(&track_id) || rows.contains_key(&track_id) {
+            continue;
+        }
+        let Some((patch, duration)) = catalog::album_patch(track_id) else {
+            continue;
+        };
+        let mut row = native
+            .iter()
+            .find(|row| id(&row["id"]) == Some(track_id))
+            .map(|r| (*r).clone())
+            .unwrap_or_else(|| json!({}));
+        if let Some(fields) = patch.as_object() {
+            for field in ["title", "artists", "coverUri", "durationMs"] {
+                if let Some(value) = fields.get(field) {
+                    row[field] = value.clone();
+                }
+            }
+        }
+        if duration > 0 && row["durationMs"].as_u64().unwrap_or(0) == 0 {
+            row["durationMs"] = json!(duration);
+        }
+        if row["title"].as_str().is_none() {
+            fetch_ids.push(track_id.to_string());
+        }
+        rows.insert(track_id, row);
+    }
+    if !fetch_ids.is_empty() {
+        for mut remote in fetch(&fetch_ids) {
+            if let Some(patch) = id(&remote["id"]).and_then(|i| rows.get_mut(&i)) {
+                if let (Some(dst), Some(src)) = (remote.as_object_mut(), patch.as_object()) {
+                    dst.extend(src.clone());
+                    *patch = remote;
+                }
+            }
+        }
+    }
+    if rows.is_empty() {
+        return tracks;
+    }
+    let mut before: HashMap<Option<u64>, Vec<crate::api::Track>> = HashMap::new();
+    let mut next = None;
+    for (index, &track_id) in order.iter().enumerate().rev() {
+        if known.contains(&track_id) {
+            next = Some(track_id);
+            continue;
+        }
+        let Some(mut row) = rows.remove(&track_id) else {
+            continue;
+        };
+        if row["title"].as_str().is_none_or(str::is_empty) {
+            continue;
+        }
+        row["id"] = json!(track_id);
+        row["available"] = json!(true);
+        if row["contentWarning"].is_null() {
+            row["explicit"] = json!(true);
+        }
+        if row["artists"].as_array().is_none_or(Vec::is_empty) {
+            row["artists"] = album["artists"].clone();
+        }
+        if row["coverUri"].is_null() {
+            row["coverUri"] = album["coverUri"].clone();
+        }
+        row["albums"] = json!([{"id": album_id, "title": album["title"], "year": album["year"], "trackPosition": {"index": index+1}}]);
+        if let Some(track) = crate::api::parse_track(&row) {
+            before.entry(next).or_default().push(track);
+        }
+    }
+    let mut restored =
+        Vec::with_capacity(tracks.len() + before.values().map(Vec::len).sum::<usize>());
+    for track in tracks {
+        if let Ok(id) = track.id.parse() {
+            restored.extend(before.remove(&Some(id)).into_iter().flatten().rev());
+        }
+        restored.push(track);
+    }
+    restored.extend(before.remove(&None).into_iter().flatten().rev());
+    restored
+}
+
+fn open(recording: &Recording, deadline: Instant, wanted: Weak<()>) -> Option<(Arc<Buf>, Decoder)> {
+    static HTTP: OnceLock<Option<Client>> = OnceLock::new();
+    let http = HTTP
+        .get_or_init(|| {
+            Client::builder()
+                .https_only(true)
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(8))
+                .build()
+                .ok()
+        })
+        .as_ref()?;
+    let response = http.get(&recording.url).send().ok()?;
+    if wanted.strong_count() == 0
+        || Instant::now() >= deadline
+        || response.status() != reqwest::StatusCode::OK
+    {
+        return None;
+    }
+    if response
+        .content_length()
+        .is_some_and(|len| len == 0 || len > 128 << 20)
+    {
+        return None;
+    }
+    let buf = Buf::download(response, Some(deadline));
+    let mut decoder = Decoder::new(buf.reader()).ok()?;
+    buf.finish_probe();
+    decoder.use_duration_hint(recording.duration_ms);
+    Some((buf, decoder))
+}
+
+fn first_ready<T: Send + 'static>(
+    recordings: Vec<Recording>,
+    budget: Duration,
+    stagger: Duration,
+    attempt: impl Fn(&Recording, Instant, Weak<()>) -> Option<T> + Copy + Send + 'static,
+) -> Option<T> {
+    let deadline = Instant::now() + budget;
+    let wanted = Arc::new(());
+    let (tx, rx) = mpsc::channel();
+    let mut remaining = recordings.into_iter().peekable();
+    let mut pending = 0;
+    loop {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        if let Some(recording) = remaining.next() {
+            let tx = tx.clone();
+            let wanted = Arc::downgrade(&wanted);
+            std::thread::spawn(move || {
+                let _ = tx.send(attempt(&recording, deadline, wanted));
+            });
+            pending += 1;
+        }
+        if pending == 0 {
+            return None;
+        }
+        let mut wait = deadline.saturating_duration_since(Instant::now());
+        if remaining.peek().is_some() {
+            wait = wait.min(stagger);
+        }
+        match rx.recv_timeout(wait) {
+            Ok(Some(value)) => return Some(value),
+            Ok(None) => pending -= 1,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+pub(super) fn resolve(
+    track: &str,
+    allow_explicit: bool,
+    budget: Duration,
+    original: impl FnOnce() -> crate::api::Res<(Arc<Buf>, Decoder)>,
+) -> crate::api::Res<(Arc<Buf>, Decoder)> {
+    if allow_explicit {
+        let recordings = lookup(track);
+        if !recordings.is_empty() {
+            if let Some(audio) = first_ready(recordings, budget, Duration::from_millis(450), open) {
+                return Ok(audio);
+            }
+        }
+    }
+    original()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn album_restores_only_known_recordings_in_release_order() {
+        let album = serde_json::json!({
+            "id": 24720439, "title": "test", "artists": [],
+            "volumes": [[
+                {"id": 110945085, "title": "before"},
+                {"id": 142464338, "title": "unavailable", "available": false},
+                {"id": 110945087, "title": "after"},
+                {"id": 42, "title": "extra"}
+            ]]
+        });
+        let tracks = restore_album_with_mode(&album, true, |_| Vec::new());
+        let index = tracks.iter().position(|t| t.id == "142464338").unwrap();
+        assert_eq!(tracks[index].title, "лиза, настя");
+        assert_eq!(tracks[index].album_id.as_deref(), Some("24720439"));
+        assert!(tracks[index].explicit);
+        assert!(tracks.iter().position(|t| t.title == "before").unwrap() < index);
+        assert!(tracks.iter().position(|t| t.title == "after").unwrap() > index);
+        assert_eq!(tracks.iter().filter(|t| t.id == "142464338").count(), 1);
+        assert_eq!(tracks.last().unwrap().title, "extra");
+        let off = restore_album_with_mode(&album, false, |_| panic!());
+        assert_eq!(off.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "reads the public synchronized lyrics file"]
+    fn public_anacondaz_lyrics_have_timestamps() {
+        let result = lyrics("25319594").unwrap();
+        assert!(result.synced.len() > 40);
+        assert!((result.synced[0].from - 7.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn missing_disabled_and_timed_out_replacements_use_the_original() {
+        for (track, allow, budget) in [
+            ("0", true, Duration::from_secs(2)),
+            ("25168291", false, Duration::from_secs(2)),
+            ("25168291", true, Duration::ZERO),
+        ] {
+            let result = resolve(track, allow, budget, || Err("original".into()));
+            assert_eq!(result.err().as_deref(), Some("original"));
+        }
+    }
+
+    #[test]
+    #[ignore = "streams public catalog recordings"]
+    fn public_replacements_decode_and_seek() {
+        use rodio::Source;
+        for id in ["25168291", "38559822", "67570047"] {
+            let started = Instant::now();
+            let (buf, mut decoder) = resolve(id, true, Duration::from_secs(2), || {
+                Err(format!("no replacement for {id}"))
+            })
+            .unwrap();
+            let startup = started.elapsed();
+            assert!(buf.replacement);
+            assert_eq!(decoder.by_ref().take(2048).count(), 2048);
+            decoder.try_seek(Duration::from_secs(2)).unwrap();
+            assert!(decoder.by_ref().take(16384).any(|s| s.abs() > 0.0001));
+            println!("{id}: first decoded frame in {startup:?}");
+        }
+    }
+
+    #[test]
+    fn a_bad_or_stalled_mirror_does_not_block_the_next() {
+        let mirrors: Vec<_> = (0..3)
+            .map(|id| Recording {
+                url: id.to_string(),
+                duration_ms: 0,
+            })
+            .collect();
+        let answer = first_ready(
+            mirrors.clone(),
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            |r, _, wanted| {
+                if r.url == "0" {
+                    while wanted.strong_count() > 0 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                (r.url == "2").then_some(2)
+            },
+        );
+        assert_eq!(answer, Some(2));
+        assert!(first_ready(
+            mirrors,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            |_, _, _| None::<()>
+        )
+        .is_none());
+    }
+}

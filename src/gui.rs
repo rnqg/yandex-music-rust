@@ -348,7 +348,7 @@ impl Ctx {
             app.set_artists_longest(longest.into());
             app.set_track_version(t.version.clone().into());
             app.set_track_explicit(t.explicit);
-            app.set_has_lyrics(t.lyrics);
+            app.set_has_lyrics(crate::anticensor::has_lyrics(&t));
             if let Some(c) = t.color {
                 app.set_tint(player_tint(c));
                 app.set_accent(rgb(c));
@@ -649,6 +649,7 @@ impl Ctx {
                 self.refresh_list();
             }
             Page::Collection => self.refresh_collection(),
+            Page::Settings => app.set_catalog_count(crate::anticensor::count() as i32),
             Page::Search => {
                 self.refresh_search();
                 self.refresh_results();
@@ -1908,6 +1909,9 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
     show_playback_rules(&app, &cfg.playback_rules);
     player.send(Cmd::Rules(cfg.playback_rules.clone()));
     app.set_crossfade(cfg.crossfade);
+    crate::anticensor::set_enabled(cfg.anticensor);
+    app.set_anticensor(cfg.anticensor);
+    player.send(Cmd::Anticensor(cfg.anticensor));
     app.set_crossfade_seconds(cfg.crossfade_seconds.clamp(1, 12) as i32);
     player.send(Cmd::Crossfade(if cfg.crossfade { cfg.crossfade_seconds.clamp(1, 12) } else { 0 }));
     app.set_windows(cfg!(windows));
@@ -3267,7 +3271,7 @@ impl Ctx {
             items.push(self.menu_entry("dislike", "Не нравится", icons.get_m_dislike(), false));
         }
         items.push(self.menu_entry("playlist", "Добавить в плейлист", icons.get_m_add_playlist(), true));
-        if t.lyrics && current {
+        if current && crate::anticensor::has_lyrics(&t) {
             items.push(self.menu_entry("lyrics", "Показать текст песни", icons.get_m_lyrics(), false));
         }
         items.push(self.menu_entry("share", "Поделиться", icons.get_m_share(), true));
@@ -3323,6 +3327,10 @@ impl Ctx {
             let mut st = self.st.borrow_mut();
             st.cfg.allow_explicit = allow;
             st.cfg.save();
+            drop(st);
+            crate::api::ALLOW_EXPLICIT.store(allow, Ordering::Relaxed);
+            crate::anticensor::invalidate();
+            self.catalog_changed();
             return;
         }
         app.set_account_open(false);
@@ -3359,6 +3367,40 @@ impl Ctx {
         let app = ui.global::<App>();
         match id {
             "unique-wave" => self.change_rules(|r| r.unique_wave = !r.unique_wave),
+            "anticensor" => {
+                let mut st = self.st.borrow_mut();
+                st.cfg.anticensor = !st.cfg.anticensor;
+                crate::anticensor::set_enabled(st.cfg.anticensor);
+                app.set_anticensor(st.cfg.anticensor);
+                self.player.send(Cmd::Anticensor(st.cfg.anticensor));
+                st.cfg.save();
+                drop(st);
+                self.catalog_changed();
+            }
+            "update-catalog" => {
+                if app.get_catalog_updating() { return; }
+                app.set_catalog_updating(true);
+                std::thread::spawn(|| {
+                    let result = crate::anticensor::refresh();
+                    let _ = slint::invoke_from_event_loop(move || with_ctx(|ctx| {
+                        let ui = ctx.ui();
+                        let app = ui.global::<App>();
+                        app.set_catalog_updating(false);
+                        match result {
+                            Ok(count) => {
+                                app.set_catalog_count(count as i32);
+                                ctx.player.send(Cmd::CatalogUpdated);
+                                ctx.catalog_changed();
+                                ctx.toast("Каталог обновлён");
+                            }
+                            Err(error) => {
+                                crate::config::log(format!("анти-цензура: {error}"));
+                                ctx.toast("Не удалось обновить каталог. Доступна предыдущая версия");
+                            }
+                        }
+                    }));
+                });
+            }
             "crossfade" => {
                 let mut st = self.st.borrow_mut();
                 st.cfg.crossfade = !st.cfg.crossfade;
@@ -3978,6 +4020,15 @@ impl Ctx {
                 self.update_lyric_current(self.player.state().position);
             }
         }
+    }
+
+    fn catalog_changed(self: &Rc<Self>) {
+        if let Some(t) = self.player.state().track {
+            self.ui().global::<App>().set_has_lyrics(crate::anticensor::has_lyrics(&t));
+        }
+        self.reset_lyrics();
+        self.sync_lyrics();
+        self.refresh();
     }
 
     fn reset_lyrics(&self) {

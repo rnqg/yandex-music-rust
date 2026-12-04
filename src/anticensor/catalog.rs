@@ -1,0 +1,409 @@
+use crate::api::Res;
+use reqwest::blocking::Client;
+use serde::Deserialize;
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{OnceLock, RwLock};
+use std::time::Duration;
+
+const SEED: &[u8] = include_bytes!("seed.json.zlib");
+const MAX_MANIFEST: usize = 6 << 20;
+const SOURCES: &[(&str, &str)] = &[
+    ("fcensor-data/FkCensorData", "list_v2.json"),
+    ("Hazzz895/FckCensorData", "list_v2.json"),
+    ("gagayhhad-tech/ym-liberty-db", "list.json"),
+    ("obamalolka-oss/FkCensor-Safari", "data/seed-catalog.json"),
+];
+
+#[derive(Clone, Debug)]
+pub(super) struct Recording {
+    pub url: String,
+    pub duration_ms: u32,
+}
+
+#[derive(Default)]
+struct Catalog {
+    audio: HashMap<u64, Vec<Recording>>,
+    tracks: HashMap<u64, Value>,
+    albums: HashMap<u64, Vec<u64>>,
+}
+
+#[derive(Deserialize)]
+struct AlbumOrder {
+    #[serde(default)]
+    volumes: Vec<Vec<Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Id(u64),
+    Link(String),
+    Detail {
+        id: Option<u64>,
+        url: Option<Value>,
+        #[serde(default, rename = "durationMs")]
+        duration_ms: u32,
+    },
+}
+
+impl Entry {
+    fn parts(self) -> Res<(String, u32)> {
+        match self {
+            Self::Id(id) => Ok((id.to_string(), 0)),
+            Self::Link(url) => Ok((url, 0)),
+            Self::Detail {
+                id,
+                url,
+                duration_ms,
+            } => {
+                let target = match url {
+                    Some(Value::String(url)) => url,
+                    Some(Value::Number(id)) => id.to_string(),
+                    None => id.ok_or("нет ID записи")?.to_string(),
+                    _ => return Err("нет адреса записи".into()),
+                };
+                Ok((target, duration_ms))
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Storage {
+    url_template: String,
+    #[serde(default)]
+    track_ids: Vec<Entry>,
+    #[serde(default)]
+    tracks: BTreeMap<u64, Entry>,
+}
+
+#[derive(Deserialize)]
+struct Source {
+    #[serde(rename = "tracksStorages")]
+    storages: Vec<Storage>,
+    #[serde(default)]
+    tracks: HashMap<u64, Value>,
+    #[serde(default)]
+    albums: HashMap<u64, AlbumOrder>,
+}
+
+#[derive(Deserialize)]
+struct SafariSource {
+    replacements: BTreeMap<u64, Entry>,
+}
+
+fn add(
+    catalog: &mut Catalog,
+    track: u64,
+    target: &str,
+    template: &str,
+    duration_ms: u32,
+) -> Res<()> {
+    let url = if target.starts_with("https://") {
+        target.to_owned()
+    } else if template.contains("%%") && target.parse::<u64>().is_ok() {
+        template.replace("%%", target)
+    } else {
+        return Err("неизвестный формат адреса записи".into());
+    };
+    let allowed = [
+        "https://raw.githubusercontent.com/",
+        "https://huggingface.co/",
+    ];
+    if !allowed.iter().any(|prefix| url.starts_with(prefix)) {
+        return Err("неизвестное хранилище записей".into());
+    }
+    let mirrors = catalog.audio.entry(track).or_default();
+    if let Some(existing) = mirrors.iter_mut().find(|r| r.url == url) {
+        if existing.duration_ms == 0 {
+            existing.duration_ms = duration_ms;
+        }
+    } else {
+        mirrors.push(Recording { url, duration_ms });
+    }
+    Ok(())
+}
+
+fn merge(documents: Vec<Value>) -> Res<Catalog> {
+    if documents.len() != SOURCES.len() {
+        return Err("неполный каталог".into());
+    }
+    let mut catalog = Catalog::default();
+    for (index, mut doc) in documents.into_iter().enumerate() {
+        let parse_error = |e: serde_json::Error| e.to_string();
+        let mut count = 0;
+        match index {
+            0 | 1 => {
+                let sources: Vec<Source> = serde_json::from_value(
+                    doc.get_mut("sources")
+                        .ok_or("неверный формат каталога")?
+                        .take(),
+                )
+                .map_err(parse_error)?;
+                for source in sources {
+                    for (id, patch) in source.tracks {
+                        let fields = catalog
+                            .tracks
+                            .entry(id)
+                            .or_insert_with(|| serde_json::json!({}));
+                        if let (Some(dst), Some(src)) = (fields.as_object_mut(), patch.as_object())
+                        {
+                            for (key, value) in src {
+                                dst.entry(key).or_insert_with(|| value.clone());
+                            }
+                        }
+                    }
+                    for (id, album) in source.albums {
+                        let order = album
+                            .volumes
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|row| {
+                                let id = row.get("id")?;
+                                id.as_u64().or_else(|| id.as_str()?.parse().ok())
+                            })
+                            .collect::<Vec<_>>();
+                        if !order.is_empty() {
+                            catalog.albums.entry(id).or_insert(order);
+                        }
+                    }
+                    for storage in source.storages {
+                        let mut template = storage.url_template;
+                        if !template.contains("://") {
+                            template.insert_str(0, "https://");
+                        }
+                        for entry in storage.track_ids {
+                            let (id, duration) = entry.parts()?;
+                            add(
+                                &mut catalog,
+                                id.parse().map_err(|_| "неверный ID")?,
+                                &id,
+                                &template,
+                                duration,
+                            )?;
+                            count += 1;
+                        }
+                        for (id, entry) in storage.tracks {
+                            let (target, duration) = entry.parts()?;
+                            add(&mut catalog, id, &target, &template, duration)?;
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            2 => {
+                let tracks: BTreeMap<u64, String> = serde_json::from_value(
+                    doc.get_mut("tracks")
+                        .ok_or("неверный формат каталога")?
+                        .take(),
+                )
+                .map_err(parse_error)?;
+                for (id, url) in tracks {
+                    add(&mut catalog, id, &url, "", 0)?;
+                    count += 1;
+                }
+            }
+            _ => {
+                let sources: BTreeMap<String, SafariSource> = serde_json::from_value(
+                    doc.get_mut("sources")
+                        .ok_or("неверный формат каталога")?
+                        .take(),
+                )
+                .map_err(parse_error)?;
+                for (id, entry) in sources.into_values().flat_map(|s| s.replacements) {
+                    let (url, duration) = entry.parts()?;
+                    add(&mut catalog, id, &url, "", duration)?;
+                    count += 1;
+                }
+            }
+        }
+        if count == 0 {
+            return Err(format!("пустой источник {}", SOURCES[index].0));
+        }
+    }
+    Ok(catalog)
+}
+
+fn unpack(bytes: &[u8]) -> Res<Catalog> {
+    let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(
+        bytes,
+        MAX_MANIFEST * SOURCES.len(),
+    )
+    .map_err(|_| "повреждён архив каталога")?;
+    merge(serde_json::from_slice(&json).map_err(|e| e.to_string())?)
+}
+
+fn active() -> &'static RwLock<Catalog> {
+    static CATALOG: OnceLock<RwLock<Catalog>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let path = crate::config::cache_dir().join("anticensor-v1.zlib");
+        let saved = std::fs::File::open(path).ok().and_then(|f| {
+            let bytes = read_bounded(f, MAX_MANIFEST * SOURCES.len()).ok()?;
+            unpack(&bytes).ok()
+        });
+        RwLock::new(saved.unwrap_or_else(|| unpack(SEED).expect("embedded track catalog")))
+    })
+}
+
+pub(super) fn lookup(track: &str) -> Vec<Recording> {
+    let id = track
+        .split(':')
+        .next()
+        .and_then(|id| id.parse::<u64>().ok());
+    id.and_then(|id| active().read().unwrap().audio.get(&id).cloned())
+        .unwrap_or_default()
+}
+
+pub(crate) fn count() -> usize {
+    active().read().unwrap().audio.len()
+}
+
+pub(super) fn lyrics_url(track: &str) -> Option<String> {
+    let id = track.split(':').next()?.parse().ok()?;
+    let catalog = active().read().unwrap();
+    let raw = catalog
+        .tracks
+        .get(&id)?
+        .pointer("/__fckCensor/lyrics")?
+        .as_str()?;
+    let path = raw.strip_prefix("https://").unwrap_or(raw);
+    path.starts_with("raw.githubusercontent.com/")
+        .then(|| format!("https://{path}"))
+}
+
+pub(super) fn album_order(id: &str) -> Option<Vec<u64>> {
+    active()
+        .read()
+        .unwrap()
+        .albums
+        .get(&id.parse::<u64>().ok()?)
+        .cloned()
+}
+
+pub(super) fn album_patch(id: u64) -> Option<(Value, u32)> {
+    let catalog = active().read().unwrap();
+    let audio = catalog.audio.get(&id)?;
+    let duration = audio
+        .iter()
+        .map(|r| r.duration_ms)
+        .find(|d| *d > 0)
+        .unwrap_or(0);
+    Some((
+        catalog.tracks.get(&id).cloned().unwrap_or_default(),
+        duration,
+    ))
+}
+
+pub(super) fn read_bounded(reader: impl Read, max: usize) -> Res<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > max {
+        return Err("слишком большой каталог".into());
+    }
+    Ok(bytes)
+}
+
+fn download() -> Res<Vec<Value>> {
+    let http = Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|e| e.to_string())?;
+    std::thread::scope(|scope| {
+        let requests: Vec<_> = SOURCES
+            .iter()
+            .map(|(repo, path)| {
+                let http = &http;
+                scope.spawn(move || {
+                    let url = format!("https://raw.githubusercontent.com/{repo}/HEAD/{path}");
+                    let response = http
+                        .get(url)
+                        .send()
+                        .and_then(|r| r.error_for_status())
+                        .map_err(|e| format!("{repo}: {e}"))?;
+                    serde_json::from_slice(&read_bounded(response, MAX_MANIFEST)?)
+                        .map_err(|e| format!("{repo}: {e}"))
+                })
+            })
+            .collect();
+        requests
+            .into_iter()
+            .map(|r| r.join().map_err(|_| "загрузка прервана")?)
+            .collect()
+    })
+}
+
+fn save(documents: Vec<Value>, path: &Path) -> Res<Catalog> {
+    let json = serde_json::to_vec(&documents).map_err(|e| e.to_string())?;
+    let catalog = merge(documents)?;
+    let dir = path.parent().ok_or("нет папки каталога")?;
+    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    file.write_all(&miniz_oxide::deflate::compress_to_vec_zlib(&json, 5))
+        .map_err(|e| e.to_string())?;
+    file.as_file().sync_all().map_err(|e| e.to_string())?;
+    file.persist(path).map_err(|e| e.to_string())?;
+    Ok(catalog)
+}
+
+pub(crate) fn refresh() -> Res<usize> {
+    let active = active();
+    let catalog = save(
+        download()?,
+        &crate::config::cache_dir().join("anticensor-v1.zlib"),
+    )?;
+    let count = catalog.audio.len();
+    *active.write().unwrap() = catalog;
+    super::invalidate();
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn seed_matches_four_source_snapshot() {
+        let catalog = unpack(SEED).unwrap();
+        assert!(catalog.tracks[&25319594]
+            .pointer("/__fckCensor/lyrics")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .contains("/25319594.lrc"));
+        assert!(catalog.albums[&24720439].contains(&142464338));
+        assert_eq!(catalog.audio.len(), 2619);
+        assert_eq!(catalog.audio.values().map(Vec::len).sum::<usize>(), 4768);
+        for mirrors in catalog.audio.values() {
+            assert_eq!(
+                mirrors.iter().map(|r| &r.url).collect::<HashSet<_>>().len(),
+                mirrors.len()
+            );
+        }
+        assert!(catalog.audio[&149360077]
+            .iter()
+            .any(|r| r.url.ends_with("/149665384")));
+        assert!(catalog.audio.contains_key(&600000001000000));
+    }
+
+    #[test]
+    #[ignore = "fetches the four public manifests"]
+    fn refresh_roundtrip_preserves_last_good_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog");
+        let fresh = save(download().unwrap(), &path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(unpack(&bytes).unwrap().audio.len(), fresh.audio.len());
+        assert!(save(vec![], &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        println!("{} unique track IDs", fresh.audio.len());
+    }
+}

@@ -171,14 +171,23 @@ impl Net {
         Net { api, uid, store: Default::default(), notify, toast: Default::default() }
     }
 
+    fn cache_key(key: &str) -> std::borrow::Cow<'_, str> {
+        if key.starts_with("album:") || key.starts_with("lyrics:") {
+            format!("{key}@{}", crate::anticensor::revision()).into()
+        } else {
+            key.into()
+        }
+    }
+
     /// None — ещё грузится.
     pub fn get(&self, key: &str) -> Option<Result<Arc<Data>, String>> {
         let mut st = self.store.lock().unwrap();
-        if let Some(s) = st.get_mut(key) {
+        let cache_key = Self::cache_key(key);
+        if let Some(s) = st.get_mut(cache_key.as_ref()) {
             s.at = Instant::now();
             return s.data.clone();
         }
-        st.insert(key.to_string(), Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
+        st.insert(cache_key.to_string(), Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
         if st.len() > 80 {
             let oldest = st.iter().filter(|(_, s)| !s.loading).min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone());
             if let Some(k) = oldest {
@@ -186,31 +195,32 @@ impl Net {
             }
         }
         drop(st);
-        self.load(key);
+        self.load(key, cache_key.into_owned());
         None
     }
 
     /// Есть ли ключ в кэше (загружен или грузится), без запроса.
     pub fn peek(&self, key: &str) -> Option<()> {
-        self.store.lock().unwrap().contains_key(key).then_some(())
+        self.store.lock().unwrap().contains_key(Self::cache_key(key).as_ref()).then_some(())
     }
 
     pub fn is_loading(&self, key: &str) -> bool {
-        self.store.lock().unwrap().get(key).is_some_and(|slot| slot.loading)
+        self.store.lock().unwrap().get(Self::cache_key(key).as_ref()).is_some_and(|slot| slot.loading)
     }
 
     pub fn refresh(&self, key: &str) {
         let mut st = self.store.lock().unwrap();
-        match st.get_mut(key) {
+        let cache_key = Self::cache_key(key);
+        match st.get_mut(cache_key.as_ref()) {
             Some(s) if s.loading => { s.refresh_again = true; return; }
             Some(s) => s.loading = true,
             None => return,
         }
         drop(st);
-        self.load(key);
+        self.load(key, cache_key.into_owned());
     }
 
-    fn load(&self, key: &str) {
+    fn load(&self, key: &str, cache_key: String) {
         let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
         std::thread::spawn(move || loop {
             let res = fetch(&api, &uid, &key).map(Arc::new);
@@ -218,7 +228,7 @@ impl Net {
                 log(format!("{key}: {e}"));
             }
             let mut st = store.lock().unwrap();
-            let slot = st.entry(key.clone()).or_insert(Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
+            let slot = st.entry(cache_key.clone()).or_insert(Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
             match (&slot.data, res) {
                 (Some(Ok(_)), Err(_)) => {}
                 (_, res) => slot.data = Some(res),
