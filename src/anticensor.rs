@@ -240,13 +240,17 @@ pub(crate) fn restore_album_with_mode(
     }
     let mut restored =
         Vec::with_capacity(tracks.len() + before.values().map(Vec::len).sum::<usize>());
+    let last_anchor = order.iter().rev().copied().find(|id| known.contains(id));
+    let mut trailing = before.remove(&None).unwrap_or_default();
     for track in tracks {
-        if let Ok(id) = track.id.parse() {
-            restored.extend(before.remove(&Some(id)).into_iter().flatten().rev());
-        }
+        let id = track.id.parse::<u64>().ok();
+        restored.extend(before.remove(&id).into_iter().flatten().rev());
         restored.push(track);
+        if last_anchor.is_some() && id == last_anchor {
+            restored.extend(trailing.drain(..).rev());
+        }
     }
-    restored.extend(before.remove(&None).into_iter().flatten().rev());
+    restored.extend(trailing.into_iter().rev());
     restored
 }
 
