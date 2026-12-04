@@ -138,6 +138,40 @@ fn parse_lyrics_file(url: &str, bytes: &[u8]) -> Option<crate::api::Lyrics> {
     (!lyrics.synced.is_empty() || !lyrics.text.is_empty()).then_some(lyrics)
 }
 
+fn catalog_row(id: u64, mut row: serde_json::Value) -> Option<serde_json::Value> {
+    use serde_json::json;
+    let (patch, duration) = catalog::album_patch(id)?;
+    for field in ["title", "artists", "coverUri", "durationMs"] {
+        if let Some(value) = patch.get(field).filter(|v| !v.is_null()) {
+            row[field] = value.clone();
+        }
+    }
+    if duration > 0 && row["durationMs"].as_u64().unwrap_or(0) == 0 {
+        row["durationMs"] = json!(duration);
+    }
+    row["id"] = json!(id);
+    Some(row)
+}
+
+pub(crate) fn list_track(row: &serde_json::Value, enabled: bool) -> Option<crate::api::Track> {
+    if let Some(track) = crate::api::parse_track(row) {
+        return Some(track);
+    }
+    if !enabled || crate::api::advertised(row) { return None; }
+    let id = row["id"].as_u64().or_else(|| row["id"].as_str()?.parse().ok())?;
+    let patched = catalog_row(id, row.clone())?;
+    catalog_track(patched)
+}
+
+fn catalog_track(mut row: serde_json::Value) -> Option<crate::api::Track> {
+    if row["title"].as_str().is_none_or(str::is_empty) { return None; }
+    row["available"] = true.into();
+    row["explicit"] = true.into();
+    let mut track = crate::api::parse_track(&row)?;
+    track.catalog_only = true;
+    Some(track)
+}
+
 pub(crate) fn restore_album_with_mode(
     album: &serde_json::Value,
     enabled: bool,
@@ -173,24 +207,12 @@ pub(crate) fn restore_album_with_mode(
         if known.contains(&track_id) || rows.contains_key(&track_id) {
             continue;
         }
-        let Some((patch, duration)) = catalog::album_patch(track_id) else {
-            continue;
-        };
-        let mut row = native
+        let row = native
             .iter()
             .find(|row| id(&row["id"]) == Some(track_id))
             .map(|r| (*r).clone())
             .unwrap_or_else(|| json!({}));
-        if let Some(fields) = patch.as_object() {
-            for field in ["title", "artists", "coverUri", "durationMs"] {
-                if let Some(value) = fields.get(field) {
-                    row[field] = value.clone();
-                }
-            }
-        }
-        if duration > 0 && row["durationMs"].as_u64().unwrap_or(0) == 0 {
-            row["durationMs"] = json!(duration);
-        }
+        let Some(row) = catalog_row(track_id, row) else { continue; };
         if row["title"].as_str().is_none() {
             fetch_ids.push(track_id.to_string());
         }
@@ -222,11 +244,6 @@ pub(crate) fn restore_album_with_mode(
         if row["title"].as_str().is_none_or(str::is_empty) {
             continue;
         }
-        row["id"] = json!(track_id);
-        row["available"] = json!(true);
-        if row["contentWarning"].is_null() {
-            row["explicit"] = json!(true);
-        }
         if row["artists"].as_array().is_none_or(Vec::is_empty) {
             row["artists"] = album["artists"].clone();
         }
@@ -234,7 +251,7 @@ pub(crate) fn restore_album_with_mode(
             row["coverUri"] = album["coverUri"].clone();
         }
         row["albums"] = json!([{"id": album_id, "title": album["title"], "year": album["year"], "trackPosition": {"index": index+1}}]);
-        if let Some(track) = crate::api::parse_track(&row) {
+        if let Some(track) = catalog_track(row) {
             before.entry(next).or_default().push(track);
         }
     }
@@ -275,11 +292,11 @@ fn open(recording: &Recording, deadline: Instant, wanted: Weak<()>) -> Option<(A
     }
     if response
         .content_length()
-        .is_some_and(|len| len == 0 || len > 128 << 20)
+        .is_some_and(|len| len == 0 || len > crate::stream::REPLACEMENT_LIMIT)
     {
         return None;
     }
-    let buf = Buf::download(response, Some(deadline));
+    let buf = Buf::download(response, Some(deadline)).ok()?;
     let mut decoder = Decoder::new(buf.reader()).ok()?;
     buf.finish_probe();
     decoder.use_duration_hint(recording.duration_ms);
@@ -325,6 +342,16 @@ fn first_ready<T: Send + 'static>(
     }
 }
 
+pub(crate) fn has_recording(track: &str) -> bool {
+    enabled() && !lookup(track).is_empty()
+}
+
+pub(crate) fn replacement_audio(track: &str, budget: Duration) -> Option<(Arc<Buf>, Decoder)> {
+    let recordings = lookup(track);
+    if recordings.is_empty() { return None; }
+    first_ready(recordings, budget, Duration::from_millis(450), open)
+}
+
 pub(super) fn resolve(
     track: &str,
     allow_explicit: bool,
@@ -332,11 +359,8 @@ pub(super) fn resolve(
     original: impl FnOnce() -> crate::api::Res<(Arc<Buf>, Decoder)>,
 ) -> crate::api::Res<(Arc<Buf>, Decoder)> {
     if allow_explicit {
-        let recordings = lookup(track);
-        if !recordings.is_empty() {
-            if let Some(audio) = first_ready(recordings, budget, Duration::from_millis(450), open) {
-                return Ok(audio);
-            }
+        if let Some(audio) = replacement_audio(track, budget) {
+            return Ok(audio);
         }
     }
     original()

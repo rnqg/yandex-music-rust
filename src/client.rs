@@ -73,8 +73,8 @@ pub fn browser_url(url: &str) -> Option<String> {
     ok.then(|| u.to_string())
 }
 
-pub fn access_configured() -> bool {
-    [OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET, SIGN_KEY, MP3_SALT].iter().all(|value| !value.is_empty())
+pub fn oauth_configured() -> bool {
+    [OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET].iter().all(|value| !value.is_empty())
 }
 
 #[cfg(test)]

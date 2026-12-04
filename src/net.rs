@@ -173,7 +173,7 @@ impl Net {
     }
 
     fn cache_key(key: &str) -> std::borrow::Cow<'_, str> {
-        if key.starts_with("album:") || key.starts_with("lyrics:") {
+        if matches!(key.split(':').next(), Some("album" | "lyrics" | "playlist" | "likes")) {
             format!("{key}@{}", crate::anticensor::revision()).into()
         } else {
             key.into()

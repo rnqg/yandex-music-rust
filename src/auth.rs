@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// Права токена, которые просим при входе.
-const SCOPE: &str = "music:content music:read music:write";
+const SCOPE: &str = "music:api-public";
 
 pub struct DeviceCode {
     pub device_code: String,
@@ -71,7 +71,7 @@ pub fn device_id() -> String {
 }
 
 pub fn device_code() -> Result<DeviceCode, String> {
-    if !crate::client::access_configured() {
+    if !crate::client::oauth_configured() {
         return Err("Для этой сборки не настроен доступ проекта к Яндекс Музыке".into());
     }
     let id = device_id();
@@ -130,6 +130,9 @@ pub fn poll(device_code: &str) -> Poll {
 
 /// Отозвать токен на сервере. Яндекс отзывает только токены, выданные с device_id.
 pub fn revoke(access: &str) -> Result<(), String> {
+    if !crate::client::oauth_configured() {
+        return Err("Для отзыва входа откройте список устройств в Яндекс ID".into());
+    }
     let v = post(
         &[("access_token", access), ("client_id", OAUTH_CLIENT_ID), ("client_secret", OAUTH_CLIENT_SECRET)],
         "/revoke_token",
@@ -142,6 +145,9 @@ pub fn revoke(access: &str) -> Result<(), String> {
 }
 
 fn refresh(refresh_token: &str) -> Result<Token, RefreshError> {
+    if !crate::client::oauth_configured() {
+        return Err(RefreshError::Unavailable("В сборке не настроено продление входа".into()));
+    }
     let v = post(
         &[
             ("grant_type", "refresh_token"),

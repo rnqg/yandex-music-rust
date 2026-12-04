@@ -1,19 +1,17 @@
 //! Трек играет, пока докачивается: декодер читает то, что уже пришло, и ждёт остальное.
 
-use std::io::{self, Read, Seek, SeekFrom};
-#[cfg(target_os = "macos")]
-use std::{fs::File, os::unix::fs::FileExt};
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// Сколько ждать следующих байтов, прежде чем считать загрузку оборвавшейся.
 const STALL: Duration = Duration::from_secs(30);
-#[cfg(target_os = "macos")]
+pub(crate) const REPLACEMENT_LIMIT: u64 = 128 << 20;
 const MEMORY_LIMIT: usize = 8 << 20;
 
 enum Storage {
     Memory(Vec<u8>),
-    #[cfg(target_os = "macos")]
     Disk { file: File, len: u64 },
 }
 
@@ -24,62 +22,56 @@ impl Default for Storage {
 }
 
 impl Storage {
-    fn with_length(length: Option<u64>) -> Self {
-        let capacity = length.unwrap_or(0) as usize;
-        #[cfg(target_os = "macos")]
-        let capacity = if capacity > MEMORY_LIMIT {
-            if let Ok(file) = tempfile::tempfile() {
-                return Self::Disk { file, len: 0 };
-            }
-            MEMORY_LIMIT
-        } else {
-            capacity
-        };
-        Self::Memory(Vec::with_capacity(capacity))
+    fn with_length(length: Option<u64>) -> io::Result<Self> {
+        if length.is_some_and(|n| n > MEMORY_LIMIT as u64) {
+            return Ok(Self::Disk { file: tempfile::tempfile()?, len: 0 });
+        }
+        Ok(Self::Memory(Vec::with_capacity(length.unwrap_or(0) as usize)))
     }
 
     fn len(&self) -> u64 {
         match self {
             Self::Memory(data) => data.len() as u64,
-            #[cfg(target_os = "macos")]
             Self::Disk { len, .. } => *len,
         }
     }
 
     fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Memory(data) => {
-                #[cfg(target_os = "macos")]
-                if data.len() <= MEMORY_LIMIT && bytes.len() > MEMORY_LIMIT - data.len() {
-                    if let Ok(file) = tempfile::tempfile() {
-                        let offset = data.len() as u64;
-                        if file.write_all_at(data, 0).and_then(|()| file.write_all_at(bytes, offset)).is_ok() {
-                            *self = Self::Disk { file, len: offset + bytes.len() as u64 };
-                            return Ok(());
-                        }
-                    }
+        if bytes.is_empty() { return Ok(()); }
+        if let Self::Memory(data) = self {
+            let needed = data.len().saturating_add(bytes.len());
+            if needed <= MEMORY_LIMIT {
+                if needed > data.capacity() {
+                    data.reserve_exact(needed.next_power_of_two() - data.len());
                 }
                 data.extend_from_slice(bytes);
+                return Ok(());
             }
-            #[cfg(target_os = "macos")]
-            Self::Disk { file, len } => {
-                file.write_all_at(bytes, *len)?;
-                *len += bytes.len() as u64;
-            }
+            let mut file = tempfile::tempfile()?;
+            file.write_all(data)?;
+            *self = Self::Disk { file, len: data.len() as u64 };
+        }
+        if let Self::Disk { file, len } = self {
+            file.seek(SeekFrom::Start(*len))?;
+            file.write_all(bytes)?;
+            *len += bytes.len() as u64;
         }
         Ok(())
     }
 
-    fn read_at(&self, position: u64, out: &mut [u8]) -> io::Result<usize> {
-        let len = out.len().min((self.len() - position) as usize);
+    fn read_at(&mut self, position: u64, out: &mut [u8]) -> io::Result<usize> {
+        let len = (out.len() as u64).min(self.len().saturating_sub(position)) as usize;
+        if len == 0 { return Ok(0); }
         match self {
             Self::Memory(data) => {
                 let from = position as usize;
                 out[..len].copy_from_slice(&data[from..from + len]);
                 Ok(len)
             }
-            #[cfg(target_os = "macos")]
-            Self::Disk { file, .. } => file.read_at(&mut out[..len], position),
+            Self::Disk { file, .. } => {
+                file.seek(SeekFrom::Start(position))?;
+                file.read(&mut out[..len])
+            }
         }
     }
 }
@@ -93,6 +85,19 @@ struct State {
     err: Option<String>,
 }
 
+impl State {
+    fn receive(&mut self, bytes: &[u8], limit: Option<u64>) -> io::Result<()> {
+        let received = self.data.len();
+        if bytes.is_empty() && self.len.is_some_and(|expected| expected != received) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "неполный аудиофайл"));
+        }
+        if limit.is_some_and(|max| bytes.len() as u64 > max.saturating_sub(received)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "слишком большой аудиофайл"));
+        }
+        self.data.append(bytes)
+    }
+}
+
 #[derive(Default)]
 pub struct Buf {
     pub replacement: bool,
@@ -103,14 +108,15 @@ pub struct Buf {
 impl Buf {
     /// Качает ответ в фоне. Если буфер больше никому не нужен (трек пропустили), загрузка
     /// останавливается.
-    pub fn download(mut resp: reqwest::blocking::Response, probe_until: Option<Instant>) -> Arc<Buf> {
+    pub fn download(mut resp: reqwest::blocking::Response, probe_until: Option<Instant>) -> io::Result<Arc<Buf>> {
         let buf = Arc::new(Buf { replacement: probe_until.is_some(), ..Default::default() });
         {
             let mut st = buf.state.lock().unwrap();
             st.probe_until = probe_until;
             st.len = resp.content_length();
-            st.data = Storage::with_length(st.len);
+            st.data = Storage::with_length(st.len)?;
         }
+        let limit = buf.replacement.then_some(REPLACEMENT_LIMIT);
         let b = buf.clone();
         std::thread::spawn(move || {
             let mut chunk = vec![0u8; 64 * 1024];
@@ -120,7 +126,7 @@ impl Buf {
                 }
                 let res = resp.read(&mut chunk);
                 let mut st = b.state.lock().unwrap();
-                match res.and_then(|n| st.data.append(&chunk[..n]).map(|()| n)) {
+                match res.and_then(|n| st.receive(&chunk[..n], limit).map(|()| n)) {
                     Ok(0) => st.done = true,
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -137,10 +143,10 @@ impl Buf {
                 }
             }
         });
-        buf
+        Ok(buf)
     }
 
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn completed_bytes(bytes: Vec<u8>) -> Arc<Self> {
         let state = State { len: Some(bytes.len() as u64), done: true, data: Storage::Memory(bytes), ..Default::default() };
         Arc::new(Self { state: Mutex::new(state), ..Default::default() })
@@ -194,7 +200,7 @@ impl symphonia::core::io::MediaSource for Reader {
 
 impl Read for Reader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let st = self.buf.wait_past(self.pos)?;
+        let mut st = self.buf.wait_past(self.pos)?;
         let have = st.data.len();
         if self.pos >= have {
             return match &st.err {
@@ -260,9 +266,53 @@ mod tests {
         assert_eq!(tail, "de");
     }
 
-    #[cfg(target_os = "macos")]
+    #[test]
+    fn enforces_stream_limit_without_content_length() {
+        let mut state = State::default();
+        state.receive(b"123", Some(5)).unwrap();
+        state.receive(b"45", Some(5)).unwrap();
+        assert!(state.receive(b"6", Some(5)).is_err());
+        assert_eq!(state.data.len(), 5);
+        state.receive(&[], Some(5)).unwrap();
+        state.len = Some(6);
+        assert!(state.receive(&[], Some(5)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "measures an isolated Windows process"]
+    fn windows_memory_during_consecutive_streams() {
+        fn peak_working_set() -> u64 {
+            let query = format!("(Get-Process -Id {}).PeakWorkingSet64", std::process::id());
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &query]).output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap().trim().parse().unwrap()
+        }
+        let chunk = vec![0x5a; 64 * 1024];
+        let before = peak_working_set();
+        let mut previous = None;
+        for _ in 0..4 {
+            let mut state = State::default();
+            for _ in 0..1024 {
+                state.receive(&chunk, Some(REPLACEMENT_LIMIT)).unwrap();
+            }
+            assert!(matches!(state.data, Storage::Disk { .. }));
+            assert_eq!(state.data.len(), 64 << 20);
+            let mut tail = [0; 8];
+            state.data.read_at((64 << 20) - 8, &mut tail).unwrap();
+            assert_eq!(tail, [0x5a; 8]);
+            previous.replace(state);
+        }
+        let after = peak_working_set();
+        drop(previous);
+        println!("Windows peak working set: {before} -> {after} bytes, 4 x 64 MiB of audio");
+        assert!(after.saturating_sub(before) < 32 << 20);
+    }
+
     #[test]
     fn long_stream_keeps_seekable_data_on_disk() {
+        assert!(matches!(Storage::with_length(Some(1 << 32)).unwrap(), Storage::Disk { .. }));
         let mut data = Storage::default();
         let chunk = [b'a'; 64 * 1024];
         for _ in 0..MEMORY_LIMIT / chunk.len() {

@@ -93,6 +93,7 @@ pub struct Shared {
     pub login: String,
     pub has_plus: bool,
     pub track: Option<Track>,
+    audio: std::sync::Weak<Buf>,
     pub source: Source,
     pub upcoming: Vec<Track>,
     pub playing: bool,
@@ -178,6 +179,12 @@ impl Player {
 
     pub fn state(&self) -> Shared {
         self.shared.lock().unwrap().clone()
+    }
+
+    pub fn current_audio(&self) -> Option<(String, Arc<Buf>)> {
+        let state = self.shared.lock().unwrap();
+        if state.loading { return None; }
+        Some((state.track.as_ref()?.id.clone(), state.audio.upgrade()?))
     }
 
     pub fn position(&self) -> f32 {
@@ -445,8 +452,9 @@ fn load_track(api: &Api, t: &Track, enabled: bool, budget: Duration) -> Res<Audi
 }
 
 fn load_original(api: &Api, t: &Track) -> Res<Audio> {
+    if t.catalog_only { return Err("Запись недоступна в каталоге".into()); }
     let url = api.stream_url(&t.id)?;
-    let buf = Buf::download(api.open(&url)?, None);
+    let buf = Buf::download(api.open(&url)?, None).map_err(|e| e.to_string())?;
     let dec = Decoder::new(buf.reader()).map_err(|e| format!("не удалось декодировать: {e}"))?;
     Ok((buf, dec))
 }
@@ -1834,6 +1842,7 @@ impl Engine {
         self.feedback("trackStarted", Some(&t), None);
         {
             let mut s = self.sh();
+            s.audio = Default::default();
             s.track = Some(t.clone());
             s.position = 0.0;
             s.duration = t.duration_ms as f32 / 1000.0;
@@ -1849,11 +1858,13 @@ impl Engine {
                     self.fade.reset();
                     self.media_seconds = overlap.media_seconds;
                     let replacement = overlap.buffer.replacement;
+                    let audio = Arc::downgrade(&overlap.buffer);
                     self.current_buf = Some(overlap.buffer);
                     self.loaded = true;
                     self.errors_in_row = 0;
                     {
                         let mut state = self.sh();
+                        state.audio = audio;
                         state.loading = false;
                         if replacement && self.media_seconds > 0.0 { state.duration = self.media_seconds; }
                     }
@@ -2025,12 +2036,14 @@ impl Engine {
             }
         }
         let replacement = buf.replacement;
+        let audio = Arc::downgrade(&buf);
         self.current_buf = Some(buf);
         self.loaded = true;
         self.held_pos = None;
         self.errors_in_row = 0;
         {
             let mut state = self.sh();
+            state.audio = audio;
             state.loading = false;
             state.duration = if replacement && self.media_seconds > 0.0 { self.media_seconds } else { t.duration_ms as f32 / 1000.0 };
         }

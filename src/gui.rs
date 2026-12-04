@@ -2821,6 +2821,12 @@ impl Ctx {
                         cfg.token = Some(t.access);
                         cfg.refresh_token = t.refresh;
                         cfg.token_expires = t.expires_in.map(|s| crate::config::now_secs().saturating_add(s));
+                        if matches!(account, Err(AccountError::Forbidden)) {
+                            let _ = slint::invoke_from_event_loop(move || {
+                                with_ctx(|c| c.show_login_retry("Яндекс не разрешил этому приложению доступ к Музыке (403)"));
+                            });
+                            return;
+                        }
                         let sealed = cfg.seal_credentials();
                         let _ = slint::invoke_from_event_loop(move || {
                             with_ctx(|c| c.finish_login(cfg, Some(sealed), account));
@@ -2849,6 +2855,9 @@ impl Ctx {
                 if cfg!(target_os = "macos") && !saved {
                     self.toast("Не удалось сохранить сеанс на этом Mac");
                 }
+            }
+            (Err(AccountError::Forbidden), _) => {
+                self.show_login_retry("Яндекс не разрешил этому приложению доступ к Музыке (403)");
             }
             (Err(AccountError::Unavailable(error)), _) => {
                 log(format!("Вход: {error}"));
@@ -3869,9 +3878,11 @@ impl Ctx {
                 let api = net.api.clone();
                 let dir = music_dir(&self.st.borrow().cfg);
                 let flac = self.st.borrow().cfg.download_flac;
+                let enabled = crate::anticensor::enabled();
+                let audio = self.player.current_audio().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf);
                 self.toast(format!("Скачиваем «{}»", t.title));
                 std::thread::spawn(move || {
-                    let res = save_track(&api, &dir, &t, flac);
+                    let res = save_track(&api, &dir, &t, flac, audio, enabled);
                     net.say(match res {
                         Ok(p) => format!("Сохранено: {}", p.display()),
                         Err(e) => format!("Не удалось скачать: {e}"),
@@ -4473,15 +4484,19 @@ impl Ctx {
         let api = net.api.clone();
         let dir = music_dir(&self.st.borrow().cfg).join(file_name(&folder));
         let flac = self.st.borrow().cfg.download_flac;
+        let playing = self.player.current_audio();
+        let player = self.player.clone();
         std::thread::spawn(move || {
             let total = tracks.len();
             let (mut ok, mut failed) = (0, 0);
             for (i, t) in tracks.iter().enumerate() {
-                if saved_already(&dir, t) {
+                let audio = playing.as_ref().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf.clone())
+                    .or_else(|| player.current_audio().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf));
+                if audio.is_none() && !t.catalog_only && !crate::anticensor::has_recording(&t.id) && saved_already(&dir, t) {
                     ok += 1;
                     continue;
                 }
-                match save_track(&api, &dir, t, flac) {
+                match save_track(&api, &dir, t, flac, audio, crate::anticensor::enabled()) {
                     Ok(_) => ok += 1,
                     Err(e) => {
                         failed += 1;
@@ -4515,6 +4530,8 @@ fn audio_ext(b: &[u8]) -> &'static str {
         [b'I', b'D', b'3', ..] => "mp3",
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => "m4a",
         [b'f', b'L', b'a', b'C', ..] => "flac",
+        [b'O', b'g', b'g', b'S', ..] => "ogg",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'A', b'V', b'E', ..] => "wav",
         [0xFF, x, ..] if x & 0xF6 == 0xF0 => "aac",
         _ => "mp3",
     }
@@ -4532,12 +4549,36 @@ fn saved_already(dir: &std::path::Path, t: &Track) -> bool {
         .any(|e| std::fs::metadata(dir.join(format!("{stem}.{e}"))).is_ok_and(|m| m.len() > 0))
 }
 
+fn save_buffer(buf: &Arc<crate::stream::Buf>, dir: &std::path::Path, stem: &str) -> Result<std::path::PathBuf, String> {
+    use std::io::{Read, Write};
+    let mut reader = buf.reader();
+    let mut head = [0; 16];
+    reader.read_exact(&mut head).map_err(|e| e.to_string())?;
+    let suffix = if buf.replacement { " (без цензуры)" } else { "" };
+    let path = dir.join(format!("{stem}{suffix}.{}", audio_ext(&head)));
+    let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    file.write_all(&head).and_then(|_| std::io::copy(&mut reader, &mut file))
+        .and_then(|_| file.as_file().sync_all()).map_err(|e| e.to_string())?;
+    file.persist(&path).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
 /// Скачать трек: сначала в `.part`, теги — в mp3 и FLAC, и только после этого переименовать в
 /// готовое имя. Обрыв оставит лишь `.part`, который следующая попытка перезапишет.
-fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool) -> Result<std::path::PathBuf, String> {
+fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool, audio: Option<Arc<crate::stream::Buf>>, enabled: bool) -> Result<std::path::PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let stem = track_file_stem(t);
-    let part = dir.join(format!("{stem}.part"));
+    if let Some(buf) = audio.filter(|b| !b.replacement || enabled) {
+        return save_buffer(&buf, dir, &stem);
+    }
+    if enabled {
+        if let Some((buf, _)) = crate::anticensor::replacement_audio(&t.id, Duration::from_secs(2)) {
+            return save_buffer(&buf, dir, &stem);
+        }
+    }
+    if t.catalog_only { return Err("Запись недоступна в каталоге".into()); }
+    let parts = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
+    let part = parts.path().join("audio");
     let mut last = String::new();
     for attempt in 0..3 {
         if attempt > 0 {
@@ -4584,7 +4625,7 @@ fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool) -> Result
         let tags = crate::tags::Tags { title: &title, artist: &t.artists, album: &t.album_title, year: t.year, track: t.position, cover: cover.as_deref() };
         if remux {
             let path = dir.join(format!("{stem}.flac"));
-            let tmp = dir.join(format!("{stem}.flac.part"));
+            let tmp = parts.path().join("audio.flac");
             match crate::flac::from_mp4(&part, &tmp, crate::tags::flac_blocks(&tags)) {
                 Ok(()) => {
                     let _ = std::fs::remove_file(&part);
@@ -4600,7 +4641,7 @@ fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool) -> Result
         }
         if ext == "mp3" {
             let tag = crate::tags::id3(&tags);
-            let tagged = dir.join(format!("{stem}.tagged.part"));
+            let tagged = parts.path().join("tagged.mp3");
             {
                 use std::io::{Read as _, Seek as _, Write as _};
                 let mut src = std::fs::File::open(&part).map_err(|e| e.to_string())?;
@@ -4623,6 +4664,39 @@ fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool) -> Result
     finish().inspect_err(|_| {
         let _ = std::fs::remove_file(&part);
     })
+}
+
+#[cfg(test)]
+#[test]
+fn download_uses_the_playing_bytes_without_resolving_the_track_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let track = crate::api::parse_track(&serde_json::json!({"id":142464338,"title":"test"})).unwrap();
+    let bytes = b"fLaC1234567890123456789";
+    for replacement in [false, true] {
+        let mut buf = crate::stream::Buf::completed_bytes(bytes.to_vec());
+        Arc::get_mut(&mut buf).unwrap().replacement = replacement;
+        let path = save_track(&Api::new(""), dir.path(), &track, true, Some(buf), true).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(path.to_string_lossy().contains("(без цензуры)"), replacement);
+        assert_eq!(path.extension().unwrap(), "flac");
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "downloads one public catalog recording"]
+fn saved_catalog_audio_matches_the_complete_playback_stream() {
+    use sha2::{Digest, Sha256};
+    let (buf, _decoder) = crate::anticensor::replacement_audio("25168291", Duration::from_secs(8)).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let track = crate::api::parse_track(&serde_json::json!({"id":25168291,"title":"audio"})).unwrap();
+    let path = save_track(&Api::new(""), dir.path(), &track, false, Some(buf.clone()), true).unwrap();
+    let mut played = Sha256::new();
+    let size = std::io::copy(&mut buf.reader(), &mut played).unwrap();
+    let mut saved = Sha256::new();
+    assert_eq!(std::io::copy(&mut std::fs::File::open(path).unwrap(), &mut saved).unwrap(), size);
+    assert!(size > 65536 && buf.complete());
+    assert_eq!(saved.finalize(), played.finalize());
 }
 
 /// Колбэки новых экранов: поиск, исполнитель, полноэкранный плеер, меню, настройки звука.

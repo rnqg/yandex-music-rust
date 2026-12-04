@@ -35,7 +35,7 @@ jobs:
       - run: shasum -a 256 "$RUNNER_TEMP/music-rust-macos-arm64.dmg"
 
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/music-rust-macos-arm64.dmg
           archive: false
@@ -47,9 +47,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc
+      - run: cargo test --release --locked --target x86_64-pc-windows-msvc windows_memory_during_consecutive_streams -- --ignored --nocapture --test-threads=1
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Переносимая сборка
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         shell: pwsh
         run: |
           $out = Join-Path $env:RUNNER_TEMP 'portable'
@@ -63,12 +64,12 @@ jobs:
           Copy-Item "$redist/*.dll" $out
           Compress-Archive "$out/*" "$env:RUNNER_TEMP/music-rust-windows-x64-portable.zip"
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/music-rust-windows-x64-portable.zip
           archive: false
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           path: target/x86_64-pc-windows-msvc/release/music-rust.exe
           archive: false
