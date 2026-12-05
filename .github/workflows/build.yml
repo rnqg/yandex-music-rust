@@ -148,7 +148,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.artifact_run_id || github.run_id }}
           skip-decompress: true
-      - run: sudo apt-get update && sudo apt-get install -y libasound2 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libgl1 libfontconfig1 libfreetype6 libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxcb1 libxcb-shm0 xvfb xdotool x11-utils openbox scrot
+      - run: sudo apt-get update && sudo apt-get install -y libasound2 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libgl1 libfontconfig1 libfreetype6 libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxcb1 libxcb-shm0 xvfb xdotool x11-utils openbox
       - name: Первый запуск Linux без сохранённого аккаунта
         run: |
           profile=$(mktemp -d "$RUNNER_TEMP/music-profile.XXXXXX")
@@ -177,24 +177,14 @@ jobs:
               if [ -n "$window" ]; then
                 sleep 5
                 kill -0 "$player_pid"
-                xwininfo -id "$window"
                 xprop -id "$window" WM_CLASS
-                scrot "$RUNNER_TEMP/linux-first-start.png"
                 exit 0
               fi
               sleep 1
             done
-            xdotool search --name ".*" getwindowname %@ || true
             cat "$XDG_CONFIG_HOME/yamusic-rs/log.txt" 2>/dev/null || true
-            scrot "$RUNNER_TEMP/linux-first-start.png"
             exit 1
           '
-      - uses: actions/upload-artifact@v7
-        if: always()
-        with:
-          path: ${{ runner.temp }}/linux-first-start.png
-          archive: false
-          retention-days: 1
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
