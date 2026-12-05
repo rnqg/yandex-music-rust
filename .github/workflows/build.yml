@@ -26,7 +26,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: . -> ${{ runner.temp }}/music-rust-target
+          workspaces: . -> ../../_temp/music-rust-target
 
       - name: Проверка тега
         if: startsWith(github.ref, 'refs/tags/v')
@@ -116,13 +116,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: printf 'CARGO_TARGET_DIR=%s/music-rust-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev clang cmake ninja-build xvfb xdotool openbox
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev clang cmake ninja-build xvfb xdotool x11-utils openbox
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-          workspaces: . -> ${{ runner.temp }}/music-rust-target
-      - run: cargo test --locked --release
+          workspaces: . -> ../../_temp/music-rust-target
       - run: cargo build --locked --release
       - run: bash tools/appimage.sh "$RUNNER_TEMP/music-rust-linux-x86_64.AppImage"
       - name: Первый запуск Linux без сохранённого аккаунта
@@ -160,6 +159,7 @@ jobs:
             ps -eo pid,etime,stat,comm,args | grep -E "music-rust|AppRun" || true
             exit 1
           '
+      - run: cargo test --locked --release
       - uses: actions/upload-artifact@v7
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
