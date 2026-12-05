@@ -9,8 +9,11 @@ on:
     inputs:
       platform:
         type: choice
-        options: [all, macos, windows, linux]
+        options: [all, macos, windows, linux, linux-smoke]
         default: all
+      artifact_run_id:
+        type: string
+        default: ''
 
 jobs:
   macos:
@@ -116,19 +119,36 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: printf 'CARGO_TARGET_DIR=%s/music-rust-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
-      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev clang cmake ninja-build xvfb xdotool x11-utils openbox x11-apps python3-pil gdb
+      - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev clang cmake ninja-build
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          cache-on-failure: true
           workspaces: . -> ../../_temp/music-rust-target
       - run: cargo build --locked --release
+      - run: cargo test --locked --release
       - run: bash tools/appimage.sh "$RUNNER_TEMP/music-rust-linux-x86_64.AppImage"
       - uses: actions/upload-artifact@v7
-        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/music-rust-linux-x86_64.AppImage
           archive: false
+          retention-days: 1
+
+  linux-smoke:
+    if: always() && (needs.linux.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'linux-smoke'))
+    needs: linux
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: music-rust-linux-x86_64.AppImage
+          path: ${{ runner.temp }}
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run_id || github.run_id }}
+          skip-decompress: true
+      - run: sudo apt-get update && sudo apt-get install -y libasound2 libxkbcommon0 libxkbcommon-x11-0 libwayland-client0 libgl1 libfontconfig1 libfreetype6 libx11-6 libx11-xcb1 libxcursor1 libxrandr2 libxi6 libxcb1 libxcb-shm0 xvfb xdotool x11-utils openbox scrot
       - name: Первый запуск Linux без сохранённого аккаунта
         run: |
           profile=$(mktemp -d "$RUNNER_TEMP/music-profile.XXXXXX")
@@ -138,6 +158,7 @@ jobs:
           export XDG_DATA_HOME="$profile/data"
           export XDG_RUNTIME_DIR="$profile/runtime"
           mkdir -m 700 "$XDG_RUNTIME_DIR"
+          chmod +x "$RUNNER_TEMP/music-rust-linux-x86_64.AppImage"
           dbus-run-session -- xvfb-run -a bash -euo pipefail -c '
             openbox --sm-disable &
             manager_pid=$!
@@ -152,38 +173,32 @@ jobs:
             trap "kill $player_pid $manager_pid 2>/dev/null || true; wait $player_pid $manager_pid 2>/dev/null || true" EXIT
             for attempt in $(seq 1 90); do
               kill -0 "$player_pid"
-              if xdotool search --onlyvisible --name "Яндекс Музыка Rust" >/dev/null; then
+              window=$(xdotool search --onlyvisible --class music-rust | head -n1 || true)
+              if [ -n "$window" ]; then
                 sleep 5
                 kill -0 "$player_pid"
+                xwininfo -id "$window"
+                xprop -id "$window" WM_CLASS
+                scrot "$RUNNER_TEMP/linux-first-start.png"
                 exit 0
               fi
               sleep 1
             done
             xdotool search --name ".*" getwindowname %@ || true
-            for window in $(xdotool search --name "Яндекс Музыка Rust"); do
-              xwininfo -id "$window" || true
-              xprop -id "$window" WM_STATE _NET_WM_STATE || true
-            done
-            child_pid=$(pgrep -P "$player_pid" | head -n1 || true)
-            if [ -n "$child_pid" ]; then
-              timeout 20s sudo gdb -q -batch -p "$child_pid" -ex "set pagination off" -ex "thread apply all bt" || true
-            fi
-            xwd -root -silent -out "$RUNNER_TEMP/linux-first-start.xwd"
-            python3 -c "from PIL import Image; import os; Image.open(os.environ[\"RUNNER_TEMP\"]+\"/linux-first-start.xwd\").save(os.environ[\"RUNNER_TEMP\"]+\"/linux-first-start.png\")"
             cat "$XDG_CONFIG_HOME/yamusic-rs/log.txt" 2>/dev/null || true
-            ps -eo pid,etime,stat,comm,args | grep -E "music-rust|AppRun" || true
+            scrot "$RUNNER_TEMP/linux-first-start.png"
             exit 1
           '
       - uses: actions/upload-artifact@v7
-        if: failure()
+        if: always()
         with:
           path: ${{ runner.temp }}/linux-first-start.png
           archive: false
-      - run: cargo test --locked --release
+          retention-days: 1
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [macos, windows, linux]
+    needs: [macos, windows, linux, linux-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: write
