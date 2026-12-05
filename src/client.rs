@@ -9,17 +9,17 @@ use std::sync::OnceLock;
 /// Адрес API Музыки.
 pub const API_BASE: &str = "https://api.music.yandex.net";
 
-pub const OAUTH_CLIENT_ID: &str = match option_env!("MUSIC_RUST_OAUTH_CLIENT_ID") { Some(value) => value, None => "" };
-pub const OAUTH_CLIENT_SECRET: &str = match option_env!("MUSIC_RUST_OAUTH_CLIENT_SECRET") { Some(value) => value, None => "" };
+pub const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
+pub const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
 pub const OAUTH_BASE: &str = "https://oauth.yandex.ru";
 
 /// Соль ссылки на mp3 из download-info.
-pub const MP3_SALT: &str = match option_env!("MUSIC_RUST_MP3_SALT") { Some(value) => value, None => "" };
+pub const MP3_SALT: &str = "XGRlBW9FXlekgbPrRHuSiA";
 /// Ключ подписи запросов get-file-info и текстов песен.
-pub const SIGN_KEY: &str = match option_env!("MUSIC_RUST_SIGN_KEY") { Some(value) => value, None => "" };
+pub const SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
 
 /// Заголовок клиента для старых методов (стрим, лайки, очередь).
-pub const ANDROID_CLIENT: &str = match option_env!("MUSIC_RUST_ANDROID_CLIENT") { Some(value) => value, None => concat!("music-rust/", env!("CARGO_PKG_VERSION")) };
+pub const ANDROID_CLIENT: &str = "YandexMusicAndroid/24023621";
 /// Версия десктопного клиента, если официальное приложение не установлено.
 const DESKTOP_VERSION_FALLBACK: &str = "5.126.1";
 
@@ -70,10 +70,6 @@ pub fn browser_url(url: &str) -> Option<String> {
     let u = reqwest::Url::parse(url.trim()).ok()?;
     let ok = u.scheme() == "https" && u.host_str().is_some_and(|h| !h.is_empty()) && u.username().is_empty() && u.password().is_none();
     ok.then(|| u.to_string())
-}
-
-pub fn oauth_configured() -> bool {
-    [OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET].iter().all(|value| !value.is_empty())
 }
 
 #[cfg(test)]

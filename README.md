@@ -4,13 +4,15 @@
 
 # Яндекс Музыка Rust
 
-Независимый плеер для macOS и Windows. В 1.3.0 появилась **Анти-цензура** с каталогом из **2 619 треков** для «Моей волны», альбомов и плейлистов. Ниже доступны стабильные сборки 1.2.0.
+Независимый плеер для macOS, Windows и Linux. В 1.3.0 появилась **Анти-цензура** с каталогом из **2 619 треков** для «Моей волны», альбомов и плейлистов. Вход — по коду устройства, как в версии 1.2.0.
 
-**[Скачать для Mac · DMG, 14 МБ](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg)**
+**[Скачать для Mac · DMG](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg)**
 
-Apple Silicon · macOS 13 и новее · [Релиз 1.2.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.2.0)
+Apple Silicon · macOS 13 и новее · [Релиз 1.3.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.0)
 
-**[Скачать для Windows · ZIP, 14 МБ](https://github.com/rnqg/yandex-music-rust/releases/download/windows-v1.2.0/music-rust-1.2.0-windows-x64-portable.zip)** · Windows 10 и 11 x64
+**[Скачать для Windows · ZIP](https://github.com/rnqg/yandex-music-rust/releases/download/v1.3.0/music-rust-windows-x64-portable.zip)** · Windows 10 и 11 x64
+
+**[Скачать для Linux · AppImage](https://github.com/rnqg/yandex-music-rust/releases/download/v1.3.0/music-rust-linux-x86_64.AppImage)** · x86_64, Ubuntu 22.04 и новее
 
 [Анти-цензура](#анти-цензура) · [Установка](#установка) · [Звук](#звук) · [Быстрые действия](#быстрые-действия) · [Замеры на Mac](#размер-на-mac)
 
@@ -114,13 +116,17 @@ Apple Silicon · macOS 13 и новее · [Релиз 1.2.0](https://github.com
 
 В 1.3.0 код появляется в плеере. Откройте **ya.ru/device**, введите код и подтвердите вход.
 
-При сборке из исходников задайте `MUSIC_RUST_OAUTH_CLIENT_ID` и `MUSIC_RUST_OAUTH_CLIENT_SECRET` для приложения с доступом к Яндекс Музыке. Если проекту выданы другие права, укажите их в `MUSIC_RUST_OAUTH_SCOPE`.
+В готовых сборках и исходниках уже настроен способ входа из версии 1.2.0. Дополнительные параметры для входа задавать не требуется.
 
-## Установка релиза 1.2.0
+## Установка релиза 1.3.0
 
 ### Windows
 
-Распакуйте ZIP и откройте **music-rust.exe**. Войдите по коду на **ya.ru/device**. Быстрые действия в плеере открываются по **Ctrl+K**. [EXE отдельно, исходники и все файлы релиза](https://github.com/rnqg/yandex-music-rust/releases/tag/windows-v1.2.0)
+Распакуйте ZIP и откройте **music-rust.exe**. Войдите по коду на **ya.ru/device**. Быстрые действия в плеере открываются по **Ctrl+K**. [EXE отдельно, исходники и все файлы релиза](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.0)
+
+### Linux
+
+Скачайте AppImage, разрешите его запуск в свойствах файла и откройте. Для запуска из терминала: `chmod +x music-rust-linux-x86_64.AppImage`, затем `./music-rust-linux-x86_64.AppImage`. Войдите по коду на **ya.ru/device**.
 
 ### macOS
 
@@ -137,7 +143,7 @@ Apple Silicon · macOS 13 и новее · [Релиз 1.2.0](https://github.com
 
 ### Если macOS блокирует первый запуск
 
-Версия 1.2.0 подписана локально. Если вы скачали DMG со страницы проекта и macOS сообщает, что Apple не удалось проверить приложение, разрешите открыть эту сборку. В релизе есть SHA-256 для сверки файла. [Релиз 1.2.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.2.0)
+Сборка для Mac подписана локально. Если вы скачали DMG со страницы проекта и macOS сообщает, что Apple не удалось проверить приложение, разрешите открыть эту сборку. В релизе есть SHA-256 для сверки файла. [Релиз 1.3.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.0)
 
 1. В предупреждении нажмите **«Готово»**.
 2. Откройте ** → Системные настройки → Конфиденциальность и безопасность**. Прокрутите до раздела **«Безопасность»**.
@@ -160,7 +166,7 @@ bash tools/macos-dmg.sh ./music-rust-macos-arm64.dmg
 
 ## Другие платформы
 
-Версии для Linux, iOS и Android в разработке.
+Версии для iOS и Android в разработке.
 
 [Сообщить об ошибке](https://github.com/rnqg/yandex-music-rust/issues) · [Написать @dozhr](https://t.me/dozhr)
 

@@ -3,10 +3,7 @@ use crate::{api::{Account, AccountError}, config::Config};
 use serde_json::Value;
 use std::time::Duration;
 
-const SCOPE: &str = match option_env!("MUSIC_RUST_OAUTH_SCOPE") {
-    Some(scope) if !scope.is_empty() => scope,
-    _ => "music:api-public",
-};
+const SCOPE: &str = "music:content music:read music:write";
 
 pub struct DeviceCode {
     pub device_code: String,
@@ -69,9 +66,6 @@ pub fn device_id() -> String {
 }
 
 pub fn device_code() -> Result<DeviceCode, String> {
-    if !crate::client::oauth_configured() {
-        return Err("Для этой сборки не настроен доступ проекта к Яндекс Музыке".into());
-    }
     let id = device_id();
     let host = crate::sys::hostname().unwrap_or_else(|| "PC".into());
     let name = format!("{} ({host})", env!("APP_NAME"));
@@ -126,9 +120,6 @@ pub fn poll(device_code: &str) -> Poll {
 
 /// Отозвать токен на сервере. Яндекс отзывает только токены, выданные с device_id.
 pub fn revoke(access: &str) -> Result<(), String> {
-    if !crate::client::oauth_configured() {
-        return Err("Для отзыва входа откройте список устройств в Яндекс ID".into());
-    }
     let v = post(
         &[("access_token", access), ("client_id", OAUTH_CLIENT_ID), ("client_secret", OAUTH_CLIENT_SECRET)],
         "/revoke_token",
@@ -141,9 +132,6 @@ pub fn revoke(access: &str) -> Result<(), String> {
 }
 
 fn refresh(refresh_token: &str) -> Result<Token, RefreshError> {
-    if !crate::client::oauth_configured() {
-        return Err(RefreshError::Unavailable("В сборке не настроено продление входа".into()));
-    }
     let v = post(
         &[
             ("grant_type", "refresh_token"),

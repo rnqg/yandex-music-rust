@@ -1,35 +1,45 @@
 #!/bin/bash
-# Собирает AppImage из уже собранного target/release/music-rust: бинарник, ярлык и значки.
-# Библиотеки не вшиваются, их даёт система: сборка на Ubuntu 22.04 работает с glibc 2.35
-# и новее. appimagetool 1.9.1 скачивается сам и сверяется по sha256; его рантайм собран
-# статически и не требует libfuse2.
-# Результат: target/appimage/music-rust-x86_64.AppImage.
 set -euo pipefail
-cd "$(dirname "$0")/.."
 
-TOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
-TOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
-OUT=target/appimage
-APPDIR="$OUT/music-rust.AppDir"
-TOOL="$OUT/appimagetool"
-
-mkdir -p "$OUT"
-if ! echo "$TOOL_SHA256  $TOOL" | sha256sum -c --status 2>/dev/null; then
-  curl -fsSL -o "$TOOL" "$TOOL_URL"
-  echo "$TOOL_SHA256  $TOOL" | sha256sum -c --quiet
-  chmod +x "$TOOL"
+if [[ $# != 1 ]]; then
+    echo 'Usage: bash tools/appimage.sh /path/to/music-rust-linux-x86_64.AppImage' >&2
+    exit 1
 fi
 
-rm -rf "$APPDIR"
-install -Dm755 target/release/music-rust "$APPDIR/usr/bin/music-rust"
-install -Dm644 packaging/music-rust.desktop "$APPDIR/usr/share/applications/music-rust.desktop"
+root="$(cd "$(dirname "$0")/.." && pwd)"
+output="$1"
+if [[ "$output" != /* ]]; then
+    output="$PWD/$output"
+fi
+if [[ -e "$output" ]]; then
+    echo "Choose a new AppImage path: $output" >&2
+    exit 1
+fi
+work="$(mktemp -d -t music-rust-appimage.XXXXXX)"
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+cd "$root"
+build="${CARGO_TARGET_DIR:-$root/target}"
+if [[ "$build" != /* ]]; then
+    build="$root/$build"
+fi
+binary="$build/release/music-rust"
+test -x "$binary"
+appdir="$work/music-rust.AppDir"
+tool="$work/appimagetool"
+curl -fsSL -o "$tool" 'https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage'
+echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $tool" | sha256sum -c --quiet
+chmod +x "$tool"
+install -Dm755 "$binary" "$appdir/usr/bin/music-rust"
+install -Dm644 packaging/music-rust.desktop "$appdir/usr/share/applications/music-rust.desktop"
 for size in 16 32 48 64 128 256; do
-  install -Dm644 "packaging/icons/$size.png" "$APPDIR/usr/share/icons/hicolor/${size}x${size}/apps/music-rust.png"
+    install -Dm644 "packaging/icons/$size.png" "$appdir/usr/share/icons/hicolor/${size}x${size}/apps/music-rust.png"
 done
-ln -s usr/bin/music-rust "$APPDIR/AppRun"
-ln -s usr/share/applications/music-rust.desktop "$APPDIR/music-rust.desktop"
-ln -s usr/share/icons/hicolor/256x256/apps/music-rust.png "$APPDIR/music-rust.png"
-ln -s music-rust.png "$APPDIR/.DirIcon"
-
-# Сам appimagetool — тоже AppImage: распаковка вместо FUSE работает и в контейнерах CI.
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$TOOL" --no-appstream "$APPDIR" "$OUT/music-rust-x86_64.AppImage"
+ln -s usr/bin/music-rust "$appdir/AppRun"
+ln -s usr/share/applications/music-rust.desktop "$appdir/music-rust.desktop"
+ln -s usr/share/icons/hicolor/256x256/apps/music-rust.png "$appdir/music-rust.png"
+ln -s music-rust.png "$appdir/.DirIcon"
+ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$tool" --no-appstream "$appdir" "$work/music-rust.AppImage"
+mv -n "$work/music-rust.AppImage" "$output"
+test ! -e "$work/music-rust.AppImage"
