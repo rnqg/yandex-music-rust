@@ -103,10 +103,9 @@ jobs:
 
   linux:
     runs-on: ubuntu-22.04
-    env:
-      CARGO_TARGET_DIR: ${{ runner.temp }}/music-rust-target
     steps:
       - uses: actions/checkout@v7
+      - run: printf 'CARGO_TARGET_DIR=%s/music-rust-target\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - run: sudo apt-get update && sudo apt-get install -y libasound2-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgl1-mesa-dev libfontconfig1-dev libfreetype6-dev libdbus-1-dev clang cmake ninja-build xvfb xdotool
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
