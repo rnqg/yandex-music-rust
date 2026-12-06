@@ -280,6 +280,38 @@ pub enum WaveSession {
     Clone(String),
 }
 
+fn missing_wave_session(error: &str) -> bool {
+    if error.starts_with("HTTP 404 ") || error.starts_with("HTTP 404:")
+        || error.starts_with("HTTP 410 ") || error.starts_with("HTTP 410:") {
+        return true;
+    }
+    let error = error.to_ascii_lowercase();
+    error.starts_with("http 400") && error.contains("session")
+        && ["not found", "expired", "not exist"].iter().any(|message| error.contains(message))
+}
+
+fn carry_wave_feedback(body: &mut Value, previous_session: Option<&str>, feedbacks: &[Value]) {
+    if let Some(session) = previous_session.filter(|_| !feedbacks.is_empty()) {
+        body["sessions"] = json!([{ "sessionId": session, "feedbacks": feedbacks }]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn wave_retries_temporary_failures_and_preserves_feedback_when_a_session_expires() {
+    assert!(!missing_wave_session("connection timeout"));
+    assert!(!missing_wave_session("HTTP 503 Service Unavailable: busy"));
+    assert!(!missing_wave_session("HTTP 401 Unauthorized: token expired"));
+    assert!(!missing_wave_session("HTTP 400 Bad Request: invalid feedback"));
+    assert!(missing_wave_session("HTTP 404 Not Found: session missing"));
+    assert!(missing_wave_session("HTTP 400 Bad Request: session expired"));
+    let feedbacks = vec![session_event("skip", Some("42"), Some(3.0), None, "batch", "from")];
+    let mut body = json!({"seeds":[WAVE]});
+    carry_wave_feedback(&mut body, Some("old-session"), &feedbacks);
+    assert_eq!(body.pointer("/sessions/0/sessionId").and_then(Value::as_str), Some("old-session"));
+    assert_eq!(body.pointer("/sessions/0/feedbacks"), Some(&json!(feedbacks)));
+}
+
 pub struct Batch {
     pub tracks: Vec<Track>,
     pub liked: Vec<String>,
@@ -1725,6 +1757,7 @@ impl Api {
         &self, station: &str, selected_seeds: Option<Vec<String>>, session: WaveSession,
         queue: &[String], feedbacks: &[Value], incognito: bool,
     ) -> Res<Batch> {
+        let mut previous_session = None;
         match session {
             WaveSession::Next(id) => {
                 let mut body = json!({ "queue": queue });
@@ -1733,7 +1766,11 @@ impl Api {
                 }
                 match self.session_req(&format!("/rotor/session/{id}/tracks"), &body) {
                     Ok(v) => return parse_batch(&v, id.to_string()),
-                    Err(e) => crate::config::log(format!("сессия {id}: {e}, начинаем новую")),
+                    Err(e) if missing_wave_session(&e) => {
+                        crate::config::log(format!("сессия {id}: {e}, начинаем новую"));
+                        previous_session = Some(id);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             WaveSession::Clone(id) => {
@@ -1754,7 +1791,11 @@ impl Api {
                         let id = str_of(&v, "radioSessionId");
                         return parse_batch(&v, id);
                     }
-                    Err(e) => crate::config::log(format!("сессия {id}: {e}, начинаем новую")),
+                    Err(e) if missing_wave_session(&e) => {
+                        crate::config::log(format!("сессия {id}: {e}, начинаем новую"));
+                        previous_session = Some(id);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             WaveSession::New => {}
@@ -1777,6 +1818,7 @@ impl Api {
         if !queue.is_empty() {
             body["queue"] = json!(queue);
         }
+        carry_wave_feedback(&mut body, previous_session.as_deref(), feedbacks);
         let v = self.session_req("/rotor/session/new", &body)?;
         let id = str_of(&v, "radioSessionId");
         let mut batch = parse_batch(&v, id)?;

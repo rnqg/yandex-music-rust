@@ -140,7 +140,7 @@ pub enum Cmd {
 enum Msg {
     Cmd(Cmd),
     Likes(Res<Vec<String>>),
-    Batch { res: Res<Batch>, replace: bool, gen: u64 },
+    Batch { res: Res<Batch>, feedbacks: Vec<serde_json::Value>, replace: bool, gen: u64 },
     WaveFilters { source: Source, res: Res<Batch>, gen: u64, finish: WaveFilterResult },
     Audio { gen: u64, res: Res<Audio>, cue: f32 },
     Prefetch { id: String, revision: u64, res: Res<Audio> },
@@ -1120,7 +1120,7 @@ impl Engine {
                 Ok(ids) => self.likes.lock().unwrap().extend(ids),
                 Err(e) => log(format!("likes: {e}")),
             },
-            Msg::Batch { res, replace, gen } => {
+            Msg::Batch { res, mut feedbacks, replace, gen } => {
                 if gen != self.batch_gen {
                     return;
                 }
@@ -1128,6 +1128,8 @@ impl Engine {
                 match res {
                     Ok(b) => self.on_batch(b, replace),
                     Err(e) => {
+                        feedbacks.append(&mut self.deferred);
+                        self.deferred = feedbacks;
                         self.error(format!("Не удалось получить треки волны: {e}"));
                         self.retry_at = Some(Instant::now() + Duration::from_secs(5));
                     }
@@ -1509,7 +1511,7 @@ impl Engine {
                 (session, seeds)
             };
             let res = api.wave_session(&station, seeds, session, &queue, &feedbacks, incognito);
-            let _ = tx.send(Msg::Batch { res, replace, gen });
+            let _ = tx.send(Msg::Batch { res, feedbacks, replace, gen });
         }));
     }
 
@@ -2162,6 +2164,23 @@ mod tests {
         );
         assert!(matches!(session, WaveSession::Clone(id) if id == "old"));
         assert_eq!(chosen, Some(saved));
+    }
+
+    #[test]
+    fn failed_wave_request_keeps_the_session_and_retries_feedback_in_order() {
+        let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+        engine.session = "same-session".into();
+        engine.fetching = true;
+        let older = serde_json::json!({"event":{"type":"trackFinished","trackId":"1"}});
+        let newer = serde_json::json!({"event":{"type":"skip","trackId":"2"}});
+        engine.deferred.push(newer.clone());
+        engine.handle(Msg::Batch {
+            res: Err("temporary connection failure".into()), feedbacks: vec![older.clone()],
+            replace: false, gen: engine.batch_gen,
+        });
+        assert_eq!(engine.session, "same-session");
+        assert_eq!(engine.deferred, vec![older, newer]);
+        assert!(!engine.fetching && engine.retry_at.is_some());
     }
 
     #[test]

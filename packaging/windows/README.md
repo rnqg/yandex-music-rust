@@ -12,3 +12,5 @@ cargo test --release --locked --target x86_64-pc-windows-msvc
 Готовый файл находится в `target\x86_64-pc-windows-msvc\release\music-rust.exe`. Можно указать путь к компилятору ресурсов в переменной `RC`.
 
 На Windows быстрые действия открываются по **Ctrl+K**. При проблемах с драйвером можно запустить `music-rust.exe --software-rendering`.
+
+Фон «Моей волны» использует DirectX 12 и синхронизацию с частотой дисплея. В режиме `--software-rendering` остаётся статичный фон.

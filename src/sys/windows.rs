@@ -374,7 +374,8 @@ pub fn copy_text(text: &str) {
         .spawn()
     {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+            let bytes: Vec<u8> = std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+            let _ = stdin.write_all(&bytes);
         }
         let _ = child.wait();
     }

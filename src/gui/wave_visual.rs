@@ -342,7 +342,10 @@ mod tests {
 
     #[test]
     fn installed_wave_shader_draws_distinct_frames() {
-        let Some(source) = source() else {
+        let source = source();
+        #[cfg(windows)]
+        let source = source.or_else(|| shader_source(include_str!("wave_fallback.glsl")));
+        let Some(source) = source else {
             assert!(Asar::open().is_none(), "installed archive has no compatible wave shader");
             return;
         };
