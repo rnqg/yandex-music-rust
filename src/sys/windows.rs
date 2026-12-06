@@ -366,17 +366,7 @@ pub fn hostname() -> Option<String> {
 
 /// Скопировать текст в буфер обмена.
 pub fn copy_text(text: &str) {
-    use std::io::Write as _;
-    use std::os::windows::process::CommandExt;
-    if let Ok(mut child) = std::process::Command::new("clip")
-        .creation_flags(0x0800_0000)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut stdin) = child.stdin.take() {
-            let bytes: Vec<u8> = std::iter::once(0xfeff).chain(text.encode_utf16()).flat_map(u16::to_le_bytes).collect();
-            let _ = stdin.write_all(&bytes);
-        }
-        let _ = child.wait();
+    if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        let _ = clipboard.set_text(text);
     }
 }

@@ -46,6 +46,7 @@ features = [
 ]
 
 [target.'cfg(windows)'.dependencies]
+arboard = { version = "3.7", default-features = false }
 futures-lite = "2"
 slint = { version = "1.18", default-features = false, features = ["accessibility", "unstable-wgpu-30"] }
 souvlaki = { version = "0.8", default-features = false }
