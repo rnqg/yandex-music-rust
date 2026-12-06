@@ -80,6 +80,16 @@ fn main() -> Result<(), slint::PlatformError> {
                 window.with_title_hidden(true).with_titlebar_transparent(true).with_fullsize_content_view(true)
             })
     };
+    #[cfg(windows)]
+    match backend.select() {
+        Err(error) if error.to_string().contains("no GPU-backed WGPU adapter") => {
+            config::log(format!("Аппаратный DirectX 12 недоступен: {error}"));
+            slint::BackendSelector::new().backend_name("winit".into())
+                .renderer_name("skia-software".into()).select()?;
+        }
+        result => result?,
+    }
+    #[cfg(not(windows))]
     backend.select()?;
     // По app_id (Wayland) и WM_CLASS (X11) окружение находит .desktop и значок.
     #[cfg(target_os = "linux")]
