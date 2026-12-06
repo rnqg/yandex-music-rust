@@ -126,7 +126,8 @@ impl Ctx {
                 if self.player.state().track.as_ref().is_some_and(|c| c.id == t.id) {
                     self.start();
                 } else {
-                    self.play_tracks(vec![*t], 0, ListKind::Tracks, "search", "Поиск");
+                    self.player.send(Cmd::TrackWave(*t));
+                    self.start();
                 }
             }
             Action::Playlist(target, title) => self.open_target(&target, &title),

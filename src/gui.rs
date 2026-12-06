@@ -4955,7 +4955,8 @@ fn register_extra(app: &App) {
             let Some(track) = c.st.borrow().artist_tracks.get(i.max(0) as usize).cloned() else { return };
             if c.player.state().track.as_ref().is_some_and(|current| current.id == track.id) {
                 c.player.send(Cmd::PlayPause);
-            } else if let Some(net) = c.st.borrow().net.clone() {
+            } else {
+                let Some(net) = c.st.borrow().net.clone() else { return };
                 net.play_artist(&c.player, &id, &name, Some(track.id));
                 c.start();
             }
