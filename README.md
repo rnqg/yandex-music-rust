@@ -8,17 +8,26 @@
 
 **[Скачать для Mac · DMG](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg)**
 
-Apple Silicon · macOS 13 и новее · [Релиз 1.3.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.0)
+Apple Silicon · macOS 13 и новее · [Релиз 1.3.1](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.1)
 
-**[Скачать для Windows · ZIP](https://github.com/rnqg/yandex-music-rust/releases/download/v1.3.0/music-rust-windows-x64-portable.zip)** · Windows 10 и 11 x64
+**[Скачать для Windows · ZIP](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-windows-x64-portable.zip)** · Windows 10 и 11 x64
 
-**[Скачать для Linux · AppImage](https://github.com/rnqg/yandex-music-rust/releases/download/v1.3.0/music-rust-linux-x86_64.AppImage)** · x86_64, Ubuntu 22.04 и новее
+**[Скачать для Linux · AppImage](https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-linux-x86_64.AppImage)** · x86_64, Ubuntu 22.04 и новее
 
 [Анти-цензура](#анти-цензура) · [Установка](#установка) · [Звук](#звук) · [Быстрые действия](#быстрые-действия) · [Замеры на Mac](#размер-на-mac)
 
 <img src="docs/my-wave.webp" width="100%" alt="Моя волна играет Purosangue. Справа портрет MACAN и обложка трека, слева подборки по настроению и жанру.">
 
 </div>
+
+## Что нового в 1.3.1
+
+- После трека из поиска продолжается волна по этому треку.
+- В карточке артиста после пяти популярных треков играет продолжение его каталога.
+- Карточки «Моей волны» нажимаются по всей ширине, включая широкие окна Windows.
+- Фон Windows рисуется через DirectX 12 и синхронизируется с частотой монитора.
+- При временных сетевых ошибках сохраняются сессия волны и пропуски с дослушиваниями.
+- О новых версиях появляется уведомление; список выпусков доступен в настройках по ссылке «Релизы на GitHub».
 
 ## Анти-цензура
 
@@ -116,11 +125,11 @@ Apple Silicon · macOS 13 и новее · [Релиз 1.3.0](https://github.com
 
 В готовых сборках и исходниках уже настроен способ входа из версии 1.2.0. Дополнительные параметры для входа задавать не требуется.
 
-## Установка релиза 1.3.0
+## Установка релиза 1.3.1
 
 ### Windows
 
-Распакуйте ZIP и откройте **music-rust.exe**. Войдите по коду на **ya.ru/device**. Быстрые действия в плеере открываются по **Ctrl+K**. [EXE отдельно, исходники и все файлы релиза](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.0)
+Распакуйте ZIP и откройте **music-rust.exe**. Войдите по коду на **ya.ru/device**. Быстрые действия в плеере открываются по **Ctrl+K**. [EXE отдельно, исходники и все файлы релиза](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.1)
 
 ### Linux
 
@@ -141,7 +150,7 @@ Apple Silicon · macOS 13 и новее · [Релиз 1.3.0](https://github.com
 
 ### Если macOS блокирует первый запуск
 
-Сборка для Mac подписана локально. Если вы скачали DMG со страницы проекта и macOS сообщает, что Apple не удалось проверить приложение, разрешите открыть эту сборку. В релизе есть SHA-256 для сверки файла. [Релиз 1.3.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.0)
+Сборка для Mac подписана локально. Если вы скачали DMG со страницы проекта и macOS сообщает, что Apple не удалось проверить приложение, разрешите открыть эту сборку. В релизе есть SHA-256 для сверки файла. [Релиз 1.3.1](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.1)
 
 1. В предупреждении нажмите **«Готово»**.
 2. Откройте ** → Системные настройки → Конфиденциальность и безопасность**. Прокрутите до раздела **«Безопасность»**.
