@@ -15,6 +15,9 @@ on:
         type: string
         default: ''
 
+env:
+  MUSIC_RUST_PUBLIC_UPDATES: "1"
+
 jobs:
   macos:
     if: github.event_name != 'workflow_dispatch' || inputs.platform == 'all' || inputs.platform == 'macos'
@@ -61,6 +64,18 @@ jobs:
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc windows_memory_during_consecutive_streams -- --ignored --nocapture --test-threads=1
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Фон волны DX12 и обработка мыши Windows
+        shell: pwsh
+        run: |
+          $profileDir = [IO.Directory]::CreateTempSubdirectory("music-render-")
+          try {
+            $env:APPDATA = Join-Path $profileDir 'roaming'
+            $env:LOCALAPPDATA = Join-Path $profileDir 'local'
+            cargo test --release --locked --target x86_64-pc-windows-msvc windows_wave_renders_continuously_and_accepts_native_mouse_clicks -- --ignored --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw "Windows rendering or mouse test failed" }
+          } finally {
+            Remove-Item -LiteralPath $profileDir.FullName -Recurse -Force
+          }
       - name: Первый запуск без сохранённого аккаунта
         shell: pwsh
         run: |

@@ -58,7 +58,7 @@ component WheelSlot inherits Rectangle {
 
     x: wrap-x + 120px * (1 + cos(f * 1rad));
     y: yc - 40px;
-    width: 334px;
+    width: max(80px, area-w - self.x);
     height: 80px;
     // Прозрачность раздаётся детям: opacity на слоте — слой на каждый слот в каждом кадре.
     property <float> alpha: max(0, edge) * (1 - 0.86 * s * s * (3 - 2 * s));

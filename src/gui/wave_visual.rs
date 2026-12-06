@@ -88,6 +88,12 @@ impl WaveVisual {
                 if app.get_wave_frame().size().width == 0 {
                     app.set_wave_frame(Image::try_from(painter.texture.clone()).expect("RGBA8 wave texture"));
                 }
+                #[cfg(windows)]
+                {
+                    use slint::winit_030::WinitWindowAccessor;
+                    ui.window().with_winit_window(|native| native.request_redraw());
+                }
+                #[cfg(not(windows))]
                 ui.window().request_redraw();
             }
         });

@@ -6,6 +6,8 @@ mod history_ui;
 mod landing_ui;
 mod multivibe;
 mod quick_actions;
+#[cfg(test)]
+mod playback_tests;
 #[cfg(any(windows, target_os = "macos"))]
 mod wave_visual;
 
@@ -1669,7 +1671,7 @@ fn start_updates(ui: &AppWindow) {
     });
     ui.global::<App>().on_update_changes(|| {
         if let Some(r) = UPDATE.with(|u| u.borrow().clone()) {
-            sys::open_url(&crate::update::changes_url(&r.version));
+            sys::open_url(&r.page);
         }
     });
     ui.global::<App>().on_update_install(|| {
@@ -3479,6 +3481,9 @@ impl Ctx {
             "project-repository" if !crate::update::REPOSITORY.is_empty() => {
                 sys::open_url(crate::update::REPOSITORY);
             }
+            "project-releases" if !crate::update::REPOSITORY.is_empty() => {
+                sys::open_url(&crate::update::releases_url());
+            }
             "project-support" => sys::open_url("https://t.me/dozhr"),
             "discord" => {
                 let on = !app.get_discord_on();
@@ -4914,8 +4919,13 @@ fn register_extra(app: &App) {
     });
     app.on_play_result(|i| {
         with_ctx(|c| {
-            let tracks = c.st.borrow().results.clone();
-            c.play_tracks(tracks, i.max(0) as usize, ListKind::Tracks, "search", "Поиск");
+            let Some(track) = c.st.borrow().results.get(i.max(0) as usize).cloned() else { return };
+            if c.player.state().track.as_ref().is_some_and(|current| current.id == track.id) {
+                c.player.send(Cmd::PlayPause);
+            } else {
+                c.player.send(Cmd::TrackWave(track));
+                c.start();
+            }
         })
     });
     app.on_like_result(|i| {
@@ -4942,8 +4952,13 @@ fn register_extra(app: &App) {
     app.on_artist_play_track(|i| {
         with_ctx(|c| {
             let Some((id, name)) = c.current_artist() else { return };
-            let tracks = c.st.borrow().artist_tracks.clone();
-            c.play_tracks(tracks, i.max(0) as usize, ListKind::Artist, &id, &name);
+            let Some(track) = c.st.borrow().artist_tracks.get(i.max(0) as usize).cloned() else { return };
+            if c.player.state().track.as_ref().is_some_and(|current| current.id == track.id) {
+                c.player.send(Cmd::PlayPause);
+            } else if let Some(net) = c.st.borrow().net.clone() {
+                net.play_artist(&c.player, &id, &name, Some(track.id));
+                c.start();
+            }
         })
     });
     app.on_artist_like_track(|i| {

@@ -67,14 +67,7 @@ fn main() -> Result<(), slint::PlatformError> {
     #[cfg(target_os = "linux")]
     let backend = backend.renderer_name("skia-software".into());
     #[cfg(windows)]
-    let backend = backend.renderer_name(
-        if std::env::args_os().any(|arg| arg == "--software-rendering") {
-            "skia-software"
-        } else {
-            "skia"
-        }
-        .into(),
-    );
+    let backend = windows_backend(backend, std::env::args_os().any(|arg| arg == "--software-rendering"));
     #[cfg(target_os = "macos")]
     let backend = {
         use slint::winit_030::winit::platform::macos::WindowAttributesExtMacOS;
@@ -96,4 +89,16 @@ fn main() -> Result<(), slint::PlatformError> {
     // Без трея на Linux спрятанное окно было бы не вернуть.
     let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--tray");
     gui::run(start_hidden, cfg)
+}
+
+#[cfg(windows)]
+fn windows_backend(backend: slint::BackendSelector, software: bool) -> slint::BackendSelector {
+    if software {
+        return backend.renderer_name("skia-software".into());
+    }
+    let mut settings = slint::wgpu_30::WGPUSettings::default();
+    settings.backends = wgpu::Backends::DX12;
+    settings.device_memory_hints = wgpu::MemoryHints::MemoryUsage;
+    backend.renderer_name("skia".into())
+        .require_wgpu_30(slint::wgpu_30::WGPUConfiguration::Automatic(settings))
 }

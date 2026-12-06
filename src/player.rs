@@ -119,6 +119,7 @@ pub enum Cmd {
     LikeTrack(Track),
     Dislike,
     Wave(Source),
+    TrackWave(Track),
     SetWaveFilters { source: Source, finish: WaveFilterResult },
     WaveRoomLeft(String),
     PlayList { source: Source, tracks: Vec<Track>, start: usize, selected: bool, after: After },
@@ -1262,6 +1263,26 @@ impl Engine {
                 self.advance(End::Dislike);
             }
             Cmd::Wave(src) => self.start_wave(src, true),
+            Cmd::TrackWave(mut track) => {
+                if !crate::api::allow_explicit() && track.explicit {
+                    self.error("Треки 18+ можно включить в меню профиля");
+                    return;
+                }
+                self.start_wave(Source::Seed {
+                    station: format!("track:{}", track.id),
+                    header: "Моя волна по треку".into(),
+                    title: track.title.clone(),
+                }, false);
+                if let Some(previous) = self.current.take() {
+                    self.history.push(previous);
+                    self.trim_history();
+                }
+                self.stop_audio();
+                track.user_requested = true;
+                self.current = Some(track);
+                self.start_current();
+                self.fetch_batch();
+            }
             Cmd::SetWaveFilters { source, finish } => self.request_wave_filters(source, finish),
             Cmd::WaveRoomLeft(id) => {
                 if matches!(&self.source, Source::SharedWave { id: current, .. } if current == &id) {
@@ -2361,6 +2382,44 @@ mod tests {
         assert!(matches!(engine.source, Source::List { .. }));
         engine.advance(End::Finished);
         assert!(engine.paused && engine.current.is_none() && engine.queue.is_empty() && !engine.sh().loading);
+    }
+
+    #[test]
+    fn search_track_starts_a_track_wave_instead_of_the_search_results() {
+        let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+        let track = |id| crate::api::parse_track(&serde_json::json!({"id":id,"title":"Песня"})).unwrap();
+        engine.queue.push_back(track(99));
+        engine.cmd(Cmd::TrackWave(track(2)));
+        assert_eq!(engine.current.as_ref().unwrap().id, "2");
+        assert_eq!(engine.source.station(), Some("track:2"));
+        assert!(engine.list.is_none() && engine.queue.is_empty());
+        engine.on_batch(Batch {
+            tracks: vec![track(7), track(8)], batch_id: "recommendations".into(),
+            session: "track-session".into(), liked: Vec::new(), seeds: None,
+        }, false);
+        assert_eq!(engine.current.as_ref().unwrap().id, "2");
+        engine.advance(End::Finished);
+        assert_eq!(engine.current.as_ref().unwrap().id, "7");
+        assert_eq!(engine.source.station(), Some("track:2"));
+        assert!(engine.list.is_none());
+        engine.advance(End::Skip);
+        assert_eq!(engine.current.as_ref().unwrap().id, "8");
+    }
+
+    #[test]
+    fn artist_queue_continues_from_fifth_to_sixth_and_seventh_tracks() {
+        let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+        let tracks = (1..=7).map(|id| crate::api::parse_track(&serde_json::json!({"id":id,"title":"Песня"})).unwrap()).collect();
+        engine.cmd(Cmd::PlayList {
+            source: Source::List { kind: ListKind::Artist, id: "artist".into(), title: "Artist".into() },
+            tracks, start: 4, selected: true, after: After::Loop,
+        });
+        assert_eq!(engine.current.as_ref().unwrap().id, "5");
+        engine.advance(End::Finished);
+        assert_eq!(engine.current.as_ref().unwrap().id, "6");
+        engine.advance(End::Skip);
+        assert_eq!(engine.current.as_ref().unwrap().id, "7");
+        assert!(matches!(engine.source, Source::List { kind: ListKind::Artist, .. }));
     }
 
     #[test]
