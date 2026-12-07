@@ -359,6 +359,14 @@ fn subdivision_grid(peaks: &[(usize, f32)], span: usize) -> Option<(f32, f32)> {
 }
 
 pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8) -> Option<Plan> {
+    plan_pair(out,incoming,duration,next_duration,seconds,false)
+}
+
+pub(super) fn plan_advanced(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8) -> Option<Plan> {
+    plan_pair(out,incoming,duration,next_duration,seconds,true)
+}
+
+fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8, advanced: bool) -> Option<Plan> {
     let (out_first, out_last) = out.audible()?;
     let (in_first, in_last) = incoming.audible()?;
     if !out.eof { return None; }
@@ -383,7 +391,8 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
         let r = b.period / a.period;
         if r > 1.5 { r * 0.5 } else if r < 0.7 { r * 2.0 } else { r }
     });
-    let tempo_mismatch = ratio.is_some_and(|r| !(0.86..=1.15).contains(&r));
+    let range = if advanced { 0.70..=1.50 } else { 0.86..=1.15 };
+    let tempo_mismatch = ratio.is_some_and(|r| !range.contains(&r));
     if tempo_mismatch {
         length = length.min((limit * 0.45).clamp(0.75, 2.0));
     }
@@ -398,7 +407,7 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
     }
     let intro = (intro - cue).max(0.0);
     if let (Some(a), Some(b), Some(ratio)) = (outgoing, next, ratio) {
-        if (0.86..=1.15).contains(&ratio) {
+        if range.contains(&ratio) {
             let speed = if (ratio - 1.0).abs() > 0.002 { ratio } else { 1.0 };
             alignment = Some((a.phase - (b.phase - cue) / speed, a.period));
             if (a.period - b.period).abs() < a.period * 0.16 {
@@ -423,7 +432,7 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
         if end - aligned >= (intro + 0.5).max(length * 0.5) { start = aligned; }
     }
     if let (Some(a), Some((phase, _)), Some(ratio)) = (outgoing, alignment, ratio) {
-        if (0.86..=1.15).contains(&ratio) && limit >= a.period * 4.0 {
+        if range.contains(&ratio) && limit >= a.period * 4.0 {
             let boundary = if file_end - end > 0.35 { end } else { out.phrase_exit(a, end, limit) };
             let bar = a.period * 4.0;
             let aligned = phase + ((boundary - limit - phase) / bar).ceil() * bar;
@@ -499,8 +508,17 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
         if let Some(hit) = cut_beat { swap = ((hit - lead_in) / active).clamp(0.15,0.85); }
         width = (beat.period * 0.55 / active).clamp(0.035, 0.32);
     }
-    let tempo = lock.map(|ratio| Tempo { ratio, hold: length, release: (outgoing.unwrap().period * 4.0).clamp(1.2, 3.0) });
-    Some(Plan { start, end, lead_in, cue, beat: outgoing.map(|p| p.period), incoming_beat: next.map(|p| p.period), tempo_mismatch, key_clash: clash == Some(true), tempo,
+    let tempo = if let Some(ratio) = lock {
+        let period = outgoing.unwrap().period;
+        let release = if advanced {
+            let available = (next_duration-cue-length*ratio-0.12)/(0.5*(1.0+ratio));
+            let release = (period*16.0).clamp(6.0,12.0).min(available);
+            if release < 1.2 { return None; }
+            release
+        } else { (period*4.0).clamp(1.2,3.0) };
+        Some(Tempo { ratio, end_ratio: 1.0, hold: length, release })
+    } else { None };
+    Some(Plan { start, end, lead_in, cue, beat: outgoing.map(|p| p.period), incoming_beat: next.map(|p| p.period), tempo_mismatch, key_clash: clash == Some(true), tempo, outgoing_tempo: None,
         mix: Mix { bass, dense: loud(left) && loud(right), bands: outgoing.is_some() && next.is_some() || mids && (clash == Some(true) || bass || left.high.min(right.high) > 0.018),
             tight_mid: echo_ms > 0 || mids && clash.unwrap_or(left.mid > left.rms * 0.68 && right.mid > right.rms * 0.68),
             hats: left.high.max(right.high) > 0.012, swap, width, echo_ms, trim: [0; 8] } })
@@ -630,6 +648,27 @@ mod tests {
         assert!(mix.end - mix.start > 5.5);
         assert!(mix.tempo.is_none());
         assert!(mix.mix.bands && mix.mix.bass);
+    }
+
+    #[test]
+    fn advanced_mode_keeps_different_tempos_aligned_through_the_whole_mix() {
+        for (left,right) in [(102.0,125.0),(125.0,102.0),(90.0,125.0),(125.0,90.0),(80.0,110.0),(160.0,110.0)] {
+            let out = drums(44_100,left,0.17);
+            let incoming = drums(48_000,right,0.08);
+            let mix = plan_advanced(&out,&incoming,14.0,120.0,9).unwrap();
+            let tempo = mix.tempo.unwrap();
+            let raw = left/right;
+            let expected = if raw > 1.5 { raw*0.5 } else if raw < 0.7 { raw*2.0 } else { raw };
+            assert!((tempo.ratio-expected).abs()<0.012,"{left}/{right}: {tempo:?}");
+            assert!(mix.end-mix.start>=3.5,"{left}/{right}: {} seconds",mix.end-mix.start);
+            assert!(!mix.tempo_mismatch && mix.mix.echo_ms==0);
+            for beat in 1..8 {
+                let incoming_hit = 0.08+beat as f32*60.0/right;
+                let output_hit = mix.start+(incoming_hit-mix.cue)/tempo.ratio;
+                let phase = (output_hit-0.17)*left/60.0;
+                assert!((phase-phase.round()).abs()<0.09,"{left}/{right}: beat {beat} phase {phase}");
+            }
+        }
     }
 
     #[test]

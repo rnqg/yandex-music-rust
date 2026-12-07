@@ -38,12 +38,13 @@ pub(crate) struct Plan {
     pub key_clash: bool,
     pub mix: Mix,
     pub tempo: Option<tempo::Tempo>,
+    pub outgoing_tempo: Option<tempo::Tempo>,
 }
 
 impl Plan {
     pub fn basic(seconds: u8, duration: f32, next_duration: f32) -> Self {
         let length = f32::from(seconds).min(duration * 0.5).min(next_duration * 0.5);
-        Self { start: duration - length, end: duration, lead_in: 0.0, cue: 0.0, beat: None, incoming_beat: None, tempo_mismatch: false, key_clash: false, tempo: None, mix: Mix::default() }
+        Self { start: duration - length, end: duration, lead_in: 0.0, cue: 0.0, beat: None, incoming_beat: None, tempo_mismatch: false, key_clash: false, tempo: None, outgoing_tempo: None, mix: Mix::default() }
     }
 
     pub fn catch_up(&mut self, position: f32) {
@@ -60,8 +61,13 @@ impl Plan {
         self.start = revised;
     }
 
+    pub fn elapsed(&self, position: f32) -> f32 {
+        let media = (position-self.start).max(0.0);
+        self.outgoing_tempo.map_or(media,|tempo| tempo.output_time(media))
+    }
+
     pub fn fade_ms(&self, position: f32) -> Option<i32> {
-        let remaining = self.end - position;
+        let remaining = self.end-self.start-self.elapsed(position);
         (position >= self.start && remaining >= 0.10).then(|| (remaining * 1000.0).round() as i32)
     }
 }

@@ -519,6 +519,7 @@ struct Overlap {
     sink: Sink,
     control: crate::crossfade::Control,
     tempo: Option<crate::crossfade::tempo::Tempo>,
+    outgoing: Option<(f32,crate::crossfade::tempo::Tempo,f32)>,
     cue: f32,
     buffer: Arc<Buf>,
     duration: Duration,
@@ -715,6 +716,11 @@ impl Engine {
     }
 
     fn pos(&self) -> f32 {
+        if let Some(overlap) = &self.overlap {
+            if let Some((start,tempo,skip)) = overlap.outgoing {
+                return start+tempo.media_time(skip+overlap.sink.get_pos().as_secs_f32());
+            }
+        }
         match self.sink() {
             Some(s) => {
                 let output = s.get_pos().as_secs_f32();
@@ -1089,7 +1095,7 @@ impl Engine {
         if self.overlap.as_ref().is_some_and(|overlap| self.queue.front().is_none_or(|t| t.id != overlap.track_id)) {
             self.cancel_overlap();
         }
-        if self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty)
+        if self.loaded && !self.paused && (self.sink().is_some_and(Sink::empty) && !self.overlap.as_ref().is_some_and(|o| o.rendered)
             || self.overlap.as_ref().is_some_and(|o| o.sink.get_pos() >= o.duration)) {
             if self.current_buf.as_ref().is_some_and(|buf| buf.replacement && buf.failed()) && self.overlap.is_none() {
                 let position = self.sh().position;
@@ -1982,8 +1988,18 @@ impl Engine {
     fn cancel_overlap(&mut self) {
         self.fade.reset();
         self.shared.lock().unwrap().mix_transition.clear();
+        let position = self.pos();
         let Some(overlap) = self.overlap.take() else { return };
         drop(overlap.sink);
+        if overlap.outgoing.is_some() {
+            if let Some(sink) = self.sink() { sink.clear(); }
+            if !self.restore_at(position) {
+                self.audio = None;
+                self.held_pos = Some(position);
+                self.paused = true;
+                self.error("Не удалось продолжить текущий трек");
+            }
+        }
         if let Some(sink) = self.sink() { sink.set_volume(self.volume * self.volume); }
         if self.queue.front().is_some_and(|t| t.id == overlap.track_id) {
             if let Ok(decoder) = Decoder::new(overlap.buffer.reader()) {
@@ -2014,7 +2030,7 @@ impl Engine {
         let mut plan = probe.and_then(|p| p.prepared.as_ref().map(|ready| ready.plan))
             .unwrap_or_else(|| crate::crossfade::Plan::basic(self.crossfade_seconds, duration, next_duration));
         let rendered = probe.and_then(|p| p.prepared.as_ref()).is_some_and(|p| p.style.is_some());
-        if rendered && plan.end-pos < 0.1 {
+        if rendered && pos>=plan.start && plan.fade_ms(pos).is_none() {
             self.mix_probe = None;
             return;
         }
@@ -2034,8 +2050,10 @@ impl Engine {
         let prepared = self.mix_probe.take().filter(|p| p.gen == self.gen && p.next == track_id && p.seconds == self.crossfade_seconds && p.advanced == crate::crossfade::models::ready()).and_then(|probe| probe.prepared);
         let style = prepared.as_ref().and_then(|p| p.style);
         let mut decoder = prepared.and_then(|mix| mix.intro).unwrap_or(decoder);
+        let mut outgoing = None;
         if rendered {
-            let skip = (pos-plan.start).max(0.0);
+            let skip = plan.elapsed(pos);
+            outgoing = plan.outgoing_tempo.map(|tempo| (plan.start,tempo,skip));
             if skip > 0.0 && !decoder.skip_intro(skip) {
                 self.prefetch = Decoder::new(buffer.reader()).ok().map(|d| (track_id, (buffer,d)));
                 return;
@@ -2054,7 +2072,7 @@ impl Engine {
         } else { self.fade.start(-fade_ms, lead_ms, plan.mix); }
         if let Some(style) = style { self.shared.lock().unwrap().mix_transition = style.title().into(); }
         sink.append(source);
-        self.overlap = Some(Overlap { track_id, sink, control, tempo: plan.tempo, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
+        self.overlap = Some(Overlap { track_id, sink, control, tempo: plan.tempo, outgoing, cue: plan.cue, buffer, media_seconds: next_duration, rendered, duration: Duration::from_millis(ms as u64) });
     }
 
     fn prefetch_next(&mut self) {
@@ -2307,7 +2325,7 @@ mod tests {
         if let Ok(expected) = std::env::var("MUSIC_MIX_EXPECT_STYLE") {
             assert_eq!(style.map(|value| format!("{value:?}")),Some(expected));
         }
-        println!("style {style:?}");
+        println!("style {style:?}, outgoing tempo {:?}",plan.outgoing_tempo);
         println!("start {:.3}, end {:.3}, cue {:.3}, tempo {:?}, mix {:?}", plan.start, plan.end, plan.cue, plan.tempo, plan.mix);
         let mut from = Decoder::new(out.reader()).unwrap();
         from.try_seek(Duration::from_secs_f32(plan.start)).unwrap();
@@ -2327,10 +2345,12 @@ mod tests {
         let rate = sources.sample_rate();
         let channels = sources.channels();
         let count = ((plan.end-plan.start) * rate as f32).round() as usize * usize::from(channels);
+        let tail = if std::env::var_os("MUSIC_MIX_TAIL").is_some() { plan.tempo.map_or(2.0,|tempo| (tempo.hold+tempo.release-(plan.end-plan.start)).max(0.0)+4.0) } else { 0.0 };
+        let rendered = count+(tail*rate as f32).round() as usize*usize::from(channels);
         let mut preview = std::env::var_os("MUSIC_MIX_PREVIEW").map(|path| {
             use std::io::Write;
             let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
-            let bytes = u32::try_from(count*2).unwrap();
+            let bytes = u32::try_from(rendered*2).unwrap();
             file.write_all(b"RIFF").unwrap();
             file.write_all(&(36+bytes).to_le_bytes()).unwrap();
             file.write_all(b"WAVEfmt \x10\x00\x00\x00\x01\x00").unwrap();
@@ -2345,7 +2365,7 @@ mod tests {
         let mut peak = 0.0_f32;
         let mut sum = 0.0;
         let mut clipped = 0;
-        for _ in 0..count {
+        for _ in 0..rendered {
             let sample = sources.next().unwrap();
             assert!(sample.is_finite());
             if let Some(file) = &mut preview {
@@ -2356,7 +2376,7 @@ mod tests {
             if sample.abs() >= 1.0 { clipped += 1; }
             sum += f64::from(sample).powi(2);
         }
-        println!("rendered {count} samples, peak {peak:.4}, RMS {:.3}, full-scale samples {clipped}", (sum / count as f64).sqrt());
+        println!("rendered {rendered} samples, peak {peak:.4}, RMS {:.3}, full-scale samples {clipped}", (sum / rendered as f64).sqrt());
         assert!(peak > 0.01 && peak <= 1.00001, "mixed peak {peak}");
         assert_eq!(clipped, 0, "mixed audio clips");
         if let Some(mut file) = preview {
@@ -2408,12 +2428,29 @@ mod tests {
                 }
                 observed = true;
                 let active = engine.overlap.as_ref().unwrap();
-                let expected_cue = plan.cue+late.map_or(0.0,|skip| plan.tempo.map_or(skip,|tempo| tempo.media_time(skip)));
+                let expected_cue = plan.cue+late.map_or(0.0,|media| {
+                    let skip = plan.elapsed(plan.start+media);
+                    plan.tempo.map_or(skip,|tempo| tempo.media_time(skip))
+                });
                 assert!((active.cue - expected_cue).abs() < 0.08,
                     "unexpected fallback on device: actual cue {}, expected {}, position {}, target {}, probe {:?}",
                     active.cue, plan.cue, engine.pos(), plan.start,
                     engine.mix_probe.as_ref().map(|p| (p.started.elapsed(), p.pending.is_some(), p.prepared.as_ref().map(|m| m.plan.cue))));
                 assert_eq!(active.tempo.is_some(), plan.tempo.is_some());
+                if std::env::var_os("MUSIC_MIX_CANCEL").is_some() && active.sink.get_pos().as_secs_f32()>(plan.end-plan.start)*0.55 {
+                    let before = engine.pos();
+                    engine.cmd(Cmd::Crossfade(0));
+                    assert!(engine.overlap.is_none() && engine.prefetch.is_some());
+                    assert!(engine.current.as_ref().is_some_and(|track| track.id=="1"));
+                    thread::sleep(Duration::from_millis(50));
+                    assert!((engine.pos()-before).abs()<0.20,"cancel changed media position: {before} -> {}",engine.pos());
+                    assert!(!engine.sink().unwrap().empty() && !engine.sink().unwrap().is_paused());
+                    engine.cmd(Cmd::Seek(3.0));
+                    thread::sleep(Duration::from_millis(30));
+                    assert!((engine.pos()-3.0).abs()<0.30);
+                    println!("muted audio device cancellation at {before:.3}, native playback and seek verified");
+                    return;
+                }
             }
             thread::sleep(engine.next_tick);
         }

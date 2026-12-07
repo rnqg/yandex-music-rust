@@ -106,14 +106,13 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
             Edge::read(source,rate,channels,0.0)
         });
         let (Some(out),Some(entering)) = (out.as_ref(),entering.as_ref()) else { continue };
-        let Some(mut plan) = analysis::plan(out,entering,end,next_duration-base_cue,seconds) else { continue };
+        let Some(mut plan) = analysis::plan_advanced(out,entering,end,next_duration-base_cue,seconds) else { continue };
         plan.cue += base_cue;
-        let bridge = bridge::plan(&mut plan,seconds,position.max((end-EDGE_SECONDS).max(0.0))+0.15,next_duration,|at| a.window(at).tags.voice);
         let length = plan.end-plan.start;
         if plan.start <= position || length < 0.5 { continue; }
         let score = candidate.score + 2.5*length/f32::from(seconds) - if plan.key_clash { 0.75 } else { 0.0 }
             + if plan.tempo.is_some() { 0.4 } else if plan.beat.is_some() { 0.2 } else { 0.0 }
-            - if bridge.is_some() { 0.9 } else { 0.0 };
+            - plan.tempo.map_or(0.0,|tempo| (tempo.ratio.ln().abs()-0.15).max(0.0)*2.0);
         if score <= high { continue; }
         let left = a.window(plan.start+length*0.5);
         let right = b.window(plan.cue+length*0.5);
@@ -123,13 +122,26 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
                 style = if left.tags.voice*left.energy > right.tags.voice*right.energy { Style::VocalA } else { Style::VocalB };
             } else if matches!(style,Style::BeatFade) && plan.mix.bass { style = Style::BassSwap; }
         } else if matches!(style,Style::VocalA|Style::VocalB) { style = Style::FilterReverb; }
-        if bridge.is_some() { style = Style::FilterReverb; }
         high = score;
-        chosen = Some((plan,style,bridge));
+        chosen = Some((plan,style));
     }
-    let (plan,mut style,bridge) = chosen.ok_or("Нет подходящих участков для сведения")?;
-    #[cfg(test)]
-    if let Some(bridge) = bridge { println!("tempo bridge {bridge:?}, incoming beat {:?}",plan.incoming_beat); }
+    let (mut plan,mut style) = chosen.ok_or("Нет подходящих участков для сведения")?;
+    if let Some(tempo) = plan.tempo {
+        let native_length = plan.end-plan.start;
+        let scale = (1.0+1.0/tempo.ratio)*0.5;
+        let length = (native_length/scale).min(f32::from(seconds));
+        let shift = (native_length-length*scale).max(0.0);
+        let leaving = super::tempo::Tempo { ratio: 1.0, end_ratio: 1.0/tempo.ratio, hold: 0.0, release: length };
+        let entering = super::tempo::Tempo { ratio: tempo.ratio, end_ratio: 1.0, hold: 0.0, release: length };
+        let cut = leaving.output_time(plan.lead_in+(native_length-plan.lead_in)*plan.mix.swap-shift);
+        plan.start += shift;
+        plan.end = plan.start+length;
+        plan.cue += shift*tempo.ratio;
+        plan.lead_in = entering.output_time((plan.lead_in*tempo.ratio-shift*tempo.ratio).max(0.0));
+        plan.mix.swap = ((cut-plan.lead_in)/(length-plan.lead_in).max(0.1)).clamp(0.15,0.85);
+        plan.tempo = Some(entering);
+        plan.outgoing_tempo = Some(leaving);
+    }
     #[cfg(test)]
     println!("chosen section voice/drums: outgoing {:.4}/{:.4}, incoming {:.4}/{:.4}",
         a.window(plan.start).tags.voice,a.window(plan.start).tags.drums,b.window(plan.cue).tags.voice,b.window(plan.cue).tags.drums);
@@ -142,7 +154,8 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
     let count = ((length + 0.12) * rate as f32).round() as usize * channels;
     let input: Vec<_> = intro.by_ref().take(count).collect();
     if input.len() < count { return Err("Недостаточно аудио для перехода".into()); }
-    let source = decoder(current, plan.start)?;
+    let mut source = decoder(current, plan.start)?;
+    if let Some(tempo) = plan.outgoing_tempo { source = source.match_tempo(tempo).ok_or("Не удалось подстроить темп текущего трека")?; }
     let left_rate = source.sample_rate();
     let left_ch = usize::from(source.channels());
     if !(1..=2).contains(&left_ch) { return Err("Не поддерживается многоканальное сведение".into()); }
@@ -154,7 +167,7 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
         else { left.get(i*left_ch+ch.min(left_ch-1)).copied().unwrap_or(0.0) }
     }})).collect();
     if plan.key_clash { style = Style::FilterReverb; }
-    let separate = bridge.is_some() || !plan.key_clash && plan.beat.is_some() && length >= 3.0;
+    let separate = plan.beat.is_some() && plan.incoming_beat.is_some() && !plan.tempo_mismatch && length >= 3.0;
     let (va,vb) = if separate || matches!(style,Style::VocalA|Style::VocalB) {
         let va = spectral::vocals(&left,rate,channels,&active)?;
         let vb = spectral::vocals(&input,rate,channels,&active)?;
@@ -163,22 +176,30 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
         let right_voice = rms(&vb)/rms(&input).max(0.001);
         #[cfg(test)]
         println!("separated vocal RMS ratios: {left_voice:.3}/{right_voice:.3}");
-        if bridge.is_some() {
-            style = Style::FilterReverb;
-        } else if left_voice > 0.18 && right_voice > 0.18 {
+        if !plan.key_clash && left_voice > 0.18 && right_voice > 0.18 {
             style = if right_voice*rms(&input) >= left_voice*rms(&left)*0.8 { Style::VocalB } else { Style::VocalA };
         } else if matches!(style,Style::VocalA|Style::VocalB) {
             style = if plan.mix.bass { Style::BassSwap } else { Style::BeatFade };
         }
         (Some(va),Some(vb))
     } else { (None,None) };
+    if plan.outgoing_tempo.is_some() && plan.tempo.is_some_and(|tempo| (tempo.ratio-1.0).abs()>0.08) { style = Style::VocalA; }
+    let bridge = if separate { bridge::plan(&plan,style) } else { None };
+    #[cfg(test)]
+    if let Some(bridge) = bridge { println!("beat-locked stem mix {bridge:?}"); }
     let beds = if bridge.is_some() {
         let a: Vec<_> = left.iter().zip(va.as_ref().unwrap()).map(|(x,v)| x-v).collect();
         let b: Vec<_> = input.iter().zip(vb.as_ref().unwrap()).map(|(x,v)| x-v).collect();
         Some((spectral::harmonic(&a,rate,channels,&active)?,spectral::harmonic(&b,rate,channels,&active)?))
     } else { None };
     let layers = beds.as_ref().map(|(a,b)| (a.as_slice(),b.as_slice()));
-    let mixed = render(&left, &input, va.as_deref().zip(vb.as_deref()), layers, Render { rate, channels, length, style, swap: plan.mix.swap, beat: plan.beat, bridge })?;
+    let mut mixed = render(&left, &input, va.as_deref().zip(vb.as_deref()), layers, Render { rate, channels, length, style, swap: plan.mix.swap, beat: plan.beat, bridge })?;
+    if let Some(tempo) = plan.tempo {
+        let count = (((tempo.hold+tempo.release-length).max(0.0)+4.0)*rate as f32).ceil() as usize*channels;
+        mixed.extend(intro.by_ref().take(count));
+        if mixed.iter().any(|x| !x.is_finite()) { return Err("Некорректный звук при возврате темпа".into()); }
+        limit(&mut mixed,rate,channels);
+    }
     intro.replace_intro(mixed);
     Ok(Prepared { plan, intro, style })
 }
