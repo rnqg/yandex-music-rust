@@ -179,6 +179,8 @@ bash tools/macos-dmg.sh ./music-rust-macos-arm64.dmg
 Нужны Rust и системные зависимости из Linux-задания в [сценарии сборки](.github/workflows/build.yml). Официальная среда выполнения моделей включается в AppImage; устанавливать её отдельно пользователям не нужно.
 
 ```bash
+(
+set -euo pipefail
 music_runtime="$(mktemp -d -t music-runtime.XXXXXX)"
 rmdir "$music_runtime"
 export CARGO_TARGET_DIR="$(mktemp -d -t music-build.XXXXXX)"
@@ -189,6 +191,7 @@ export ORT_PREFER_DYNAMIC_LINK=1
 export LD_LIBRARY_PATH="$ORT_LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 cargo build --locked --release
 bash tools/appimage.sh "$HOME/Downloads/music-rust-linux-x86_64.AppImage"
+)
 ```
 
 </details>
