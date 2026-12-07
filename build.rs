@@ -7,6 +7,17 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
     }
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let output = std::process::Command::new("xcrun")
+            .args(["--sdk", "macosx", "clang", "--print-runtime-dir"])
+            .output().expect("Не удалось найти среду выполнения clang");
+        assert!(output.status.success(), "Не удалось определить каталог clang");
+        let directory = String::from_utf8(output.stdout).expect("Неверный путь clang");
+        let directory = directory.trim();
+        assert!(std::path::Path::new(directory).join("libclang_rt.osx.a").is_file(), "Не найдена библиотека clang_rt.osx");
+        println!("cargo:rustc-link-search=native={directory}");
+        println!("cargo:rustc-link-lib=static=clang_rt.osx");
+    }
     slint_build::compile_with_config(
         "ui/app.slint",
         slint_build::CompilerConfiguration::new().with_style("fluent".into()),
