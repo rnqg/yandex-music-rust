@@ -11,6 +11,13 @@ impl Tempo {
         output + (self.ratio - 1.0) * (output.min(self.hold) + ramp * (1.0 - 0.5 * ramp / self.release))
     }
 
+    pub fn after(self, output: f32) -> Option<Self> {
+        if output < self.hold { return Some(Self { hold: self.hold-output, ..self }); }
+        let elapsed = output-self.hold;
+        if elapsed >= self.release { return None; }
+        Some(Self { ratio: 1.0+(self.ratio-1.0)*(1.0-elapsed/self.release), hold: 0.0, release: self.release-elapsed })
+    }
+
     pub fn frames(self, rate: u32) -> (usize, usize) {
         let output = ((self.hold + self.release + 0.09) * rate as f32).ceil() as usize;
         let input = (self.media_time(output as f32 / rate as f32) * rate as f32).round() as usize;
@@ -81,6 +88,18 @@ impl Tempo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimming_a_prepared_transition_keeps_the_media_clock_continuous() {
+        let tempo = Tempo { ratio: 1.12, hold: 8.0, release: 3.0 };
+        for skip in [0.0, 0.02, 2.0, 8.0, 9.5, 11.0, 15.0] {
+            for t in [0.0, 0.1, 2.0, 15.0] {
+                let expected = tempo.media_time(skip+t)-tempo.media_time(skip);
+                let actual = tempo.after(skip).map_or(t, |next| next.media_time(t));
+                assert!((actual-expected).abs()<0.00001, "skip {skip}, elapsed {t}");
+            }
+        }
+    }
 
     #[test]
     fn locks_repeated_drums_preserves_pitch_stereo_and_rejoins_the_recording() {

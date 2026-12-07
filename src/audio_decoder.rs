@@ -64,6 +64,19 @@ impl Decoder {
         Some(self)
     }
 
+    pub(crate) fn replace_intro(&mut self, mut pcm: Vec<f32>) {
+        if let Some(intro) = &self.intro { pcm.extend_from_slice(&intro.pcm[intro.offset..]); }
+        self.intro = Some(Intro { pcm: Arc::new(pcm), offset: 0 });
+    }
+
+    pub(crate) fn skip_intro(&mut self, seconds: f32) -> bool {
+        let count = (seconds * self.rate as f32).round() as usize * usize::from(self.channels);
+        let Some(intro) = &mut self.intro else { return false };
+        if count >= intro.pcm.len()-intro.offset { return false; }
+        intro.offset += count;
+        true
+    }
+
     pub(crate) fn preview_intro(&mut self, prepared: &Self) {
         self.intro.clone_from(&prepared.intro);
     }

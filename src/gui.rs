@@ -244,6 +244,9 @@ impl Ctx {
 
         if app.get_page() == Page::Settings {
             app.set_discord_status(self.discord.status().into());
+            let mut status = crate::crossfade::models::status();
+            if !s.mix_transition.is_empty() && crate::crossfade::models::ready() { status = s.mix_transition.clone(); }
+            app.set_automix_status(status.into());
         }
         if s.status == Status::Ready && self.st.borrow().net.is_none() {
             self.on_ready(&s.uid);
@@ -1911,11 +1914,13 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
     show_playback_rules(&app, &cfg.playback_rules);
     player.send(Cmd::Rules(cfg.playback_rules.clone()));
     app.set_crossfade(cfg.crossfade);
+    app.set_advanced_automix(cfg.advanced_automix);
+    crate::crossfade::models::set_enabled(cfg.crossfade && cfg.advanced_automix);
     crate::anticensor::set_enabled(cfg.anticensor);
     app.set_anticensor(cfg.anticensor);
     player.send(Cmd::Anticensor(cfg.anticensor));
-    app.set_crossfade_seconds(cfg.crossfade_seconds.clamp(1, 12) as i32);
-    player.send(Cmd::Crossfade(if cfg.crossfade { cfg.crossfade_seconds.clamp(1, 12) } else { 0 }));
+    app.set_crossfade_seconds(cfg.crossfade_seconds.clamp(1, 24) as i32);
+    player.send(Cmd::Crossfade(if cfg.crossfade { cfg.crossfade_seconds.clamp(1, 24) } else { 0 }));
     app.set_windows(cfg!(windows));
     app.set_macos(cfg!(target_os = "macos"));
     app.set_translations(crate::i18n::available());
@@ -3413,11 +3418,20 @@ impl Ctx {
                     }));
                 });
             }
+            "advanced-automix" => {
+                let mut st = self.st.borrow_mut();
+                st.cfg.advanced_automix = !st.cfg.advanced_automix;
+                app.set_advanced_automix(st.cfg.advanced_automix);
+                crate::crossfade::models::set_enabled(st.cfg.crossfade && st.cfg.advanced_automix);
+                self.player.send(Cmd::AdvancedAutomix);
+                st.cfg.save();
+            }
             "crossfade" => {
                 let mut st = self.st.borrow_mut();
                 st.cfg.crossfade = !st.cfg.crossfade;
                 app.set_crossfade(st.cfg.crossfade);
-                self.player.send(Cmd::Crossfade(if st.cfg.crossfade { st.cfg.crossfade_seconds.clamp(1, 12) } else { 0 }));
+                crate::crossfade::models::set_enabled(st.cfg.crossfade && st.cfg.advanced_automix);
+                self.player.send(Cmd::Crossfade(if st.cfg.crossfade { st.cfg.crossfade_seconds.clamp(1, 24) } else { 0 }));
                 st.cfg.save();
             }
             "block-features" => self.change_rules(|r| r.block_features = !r.block_features),
@@ -4709,7 +4723,7 @@ fn saved_catalog_audio_matches_the_complete_playback_stream() {
 fn register_extra(app: &App) {
     app.on_set_crossfade_seconds(|seconds| with_ctx(|ctx| {
         let mut st = ctx.st.borrow_mut();
-        let seconds = seconds.clamp(1, 12) as u8;
+        let seconds = seconds.clamp(1, 24) as u8;
         st.cfg.crossfade_seconds = seconds;
         ctx.ui().global::<App>().set_crossfade_seconds(i32::from(seconds));
         if st.cfg.crossfade { ctx.player.send(Cmd::Crossfade(seconds)); }

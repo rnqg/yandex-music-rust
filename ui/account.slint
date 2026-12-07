@@ -470,12 +470,19 @@ export component SettingsPage inherits Rectangle {
                 if App.crossfade: HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    for seconds in [3, 6, 9, 12]: PillButton {
+                    for seconds in [3, 6, 9, 12, 24]: PillButton {
                         text: seconds + " с";
                         height: 32px;
                         primary: seconds == App.crossfade-seconds;
                         clicked => { App.set-crossfade-seconds(seconds); }
                     }
+                }
+                if App.crossfade: SettingItem {
+                    title: T.t("Расширенный автомикс");
+                    desc: App.advanced-automix ? App.automix-status : T.t("При включении — загрузка 52 МБ. Разделение вокала");
+                    toggle: true;
+                    on: App.advanced-automix;
+                    clicked => { App.setting("advanced-automix"); }
                 }
                 for artist in App.blocked-artists: SettingItem {
                     title: artist.text;

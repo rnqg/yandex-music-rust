@@ -42,6 +42,10 @@ jobs:
 
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: cargo test --locked --release
+      - name: Локальные модели расширенного автомикса
+        env:
+          MUSIC_MODELS_DIR: ${{ runner.temp }}/music-models
+        run: cargo test --locked --release local_models_load_with_verified_weights_and_dynamic_audio_lengths -- --ignored --nocapture --test-threads=1
       - run: |
           python3 -m venv "$RUNNER_TEMP/dmg-tools"
           "$RUNNER_TEMP/dmg-tools/bin/pip" install dmgbuild==1.6.7
@@ -64,6 +68,10 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc
+      - name: Локальные модели расширенного автомикса
+        env:
+          MUSIC_MODELS_DIR: ${{ runner.temp }}/music-models
+        run: cargo test --release --locked --target x86_64-pc-windows-msvc local_models_load_with_verified_weights_and_dynamic_audio_lengths -- --ignored --nocapture --test-threads=1
       - run: cargo test --release --locked --target x86_64-pc-windows-msvc windows_memory_during_consecutive_streams -- --ignored --nocapture --test-threads=1
       - run: cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Фон волны DX12 и обработка мыши Windows
@@ -154,6 +162,10 @@ jobs:
           workspaces: . -> ../../_temp/music-rust-target
       - run: cargo build --locked --release
       - run: cargo test --locked --release
+      - name: Локальные модели расширенного автомикса
+        env:
+          MUSIC_MODELS_DIR: ${{ runner.temp }}/music-models
+        run: cargo test --locked --release local_models_load_with_verified_weights_and_dynamic_audio_lengths -- --ignored --nocapture --test-threads=1
       - run: bash tools/appimage.sh "$RUNNER_TEMP/music-rust-linux-x86_64.AppImage"
       - uses: actions/upload-artifact@v7
         with:

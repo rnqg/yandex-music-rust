@@ -35,6 +35,7 @@ pub struct Config {
     pub quality: u8,
     pub crossfade: bool,
     pub crossfade_seconds: u8,
+    pub advanced_automix: bool,
     pub anticensor: bool,
     pub eq_on: bool,
     pub eq_preset: usize,
@@ -91,8 +92,9 @@ impl Default for Config {
             discord_app_id: String::new(),
             theme: "system".into(),
             quality: 0,
-            crossfade: false,
+            crossfade: true,
             crossfade_seconds: 6,
+            advanced_automix: false,
             anticensor: true,
             eq_on: false,
             eq_preset: 1,
@@ -357,6 +359,17 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn automix_defaults_and_saved_preferences_survive_loading() {
+        let fresh = Config::default();
+        assert!(fresh.crossfade && !fresh.advanced_automix);
+        let legacy: Config = serde_json::from_str(r#"{"crossfade":false,"crossfade_seconds":9}"#).unwrap();
+        assert!(!legacy.crossfade && !legacy.advanced_automix);
+        let opted: Config = serde_json::from_str(r#"{"crossfade":true,"advanced_automix":true}"#).unwrap();
+        let saved: Config = serde_json::from_str(&serde_json::to_string(&opted).unwrap()).unwrap();
+        assert!(saved.crossfade && saved.advanced_automix);
+    }
 
     #[test]
     fn restored_login_preserves_changes_to_settings() {
