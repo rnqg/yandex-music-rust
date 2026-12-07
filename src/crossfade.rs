@@ -1,5 +1,6 @@
 pub(crate) mod analysis;
 mod harmony;
+mod rhythm;
 pub(crate) mod tempo;
 
 use std::sync::atomic::{AtomicU64, Ordering};

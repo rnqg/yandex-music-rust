@@ -1,11 +1,12 @@
 use super::{harmony::Harmony, tempo::Tempo, Mix, Plan};
 
-pub(crate) const EDGE_SECONDS: f32 = 15.0;
+pub(crate) const EDGE_SECONDS: f32 = 32.0;
 
 #[derive(Clone, Copy, Default)]
 struct Level {
     rms: f32,
     bass: f32,
+    kick: f32,
     mid: f32,
     high: f32,
 }
@@ -16,6 +17,7 @@ pub(crate) struct Edge {
     start: f32,
     eof: bool,
     harmony: Harmony,
+    rhythm: super::rhythm::Rhythm,
 }
 
 #[derive(Clone, Copy)]
@@ -33,6 +35,8 @@ impl Edge {
         let limit = (window / hop).ceil() as usize;
         let alpha = 1.0 - (-std::f32::consts::TAU * 160.0 / rate as f32).exp();
         let mut low = [0.0; 8];
+        let kick_alpha = 1.0 - (-std::f32::consts::TAU * 80.0 / rate as f32).exp();
+        let mut kick_low = [0.0; 8];
         let upper_alpha = 1.0 - (-std::f32::consts::TAU * 2600.0 / rate as f32).exp();
         let mut upper = [0.0; 8];
         let stride = (rate / 5000).max(1);
@@ -42,11 +46,13 @@ impl Edge {
         let mut bins = Vec::with_capacity(limit);
         let mut eof = false;
         'audio: for _ in 0..limit {
-            let (mut sum, mut bass, mut mid, mut high) = (0.0, 0.0, 0.0, 0.0);
+            let (mut sum, mut bass, mut kick, mut mid, mut high) = (0.0, 0.0, 0.0, 0.0, 0.0);
             for _ in 0..frames {
                 for ch in 0..usize::from(channels) {
                     let Some(x) = pcm.next() else { eof = true; break 'audio };
                     low[ch] += alpha * (x - low[ch]);
+                    kick_low[ch] += kick_alpha * (x - kick_low[ch]);
+                    kick += kick_low[ch] * kick_low[ch];
                     upper[ch] += upper_alpha * (x - upper[ch]);
                     mid += (upper[ch] - low[ch]).powi(2);
                     high += (x - upper[ch]).powi(2);
@@ -62,11 +68,11 @@ impl Edge {
                 }
             }
             let count = (frames * u32::from(channels)) as f32;
-            bins.push(Level { rms: (sum / count).sqrt(), bass: (bass / count).sqrt(), mid: (mid / count).sqrt(), high: (high / count).sqrt() });
+            bins.push(Level { rms: (sum / count).sqrt(), bass: (bass / count).sqrt(), kick: (kick / count).sqrt(), mid: (mid / count).sqrt(), high: (high / count).sqrt() });
         }
         if bins.len() < 12 { return None; }
         let harmony = Harmony::read(&tonal, rate as f32 / stride as f32);
-        Some(Self { bins, hop, start, eof, harmony })
+        Some(Self { bins, hop, start, eof, harmony, rhythm: super::rhythm::Rhythm::read(&tonal, rate as f32 / stride as f32) })
     }
 
     fn audible(&self) -> Option<(usize, usize)> {
@@ -79,7 +85,10 @@ impl Edge {
     }
 
     fn pulse(&self, first: usize, end: usize) -> Option<Pulse> {
-        self.counted_pulse(first, end).or_else(|| self.pattern_pulse(first, end))
+        self.counted_pulse(first, end).or_else(|| self.pattern_pulse(first, end)).or_else(|| {
+            self.rhythm.pulse(first as f32 * self.hop, end as f32 * self.hop)
+                .map(|(period, phase)| Pulse { period, phase: self.start + phase })
+        })
     }
 
     fn pattern_pulse(&self, first: usize, end: usize) -> Option<Pulse> {
@@ -90,7 +99,7 @@ impl Edge {
         let mut moments = [(0.0_f32, 0.0_f32); 3];
         let mut strongest = 0.0_f32;
         for &frame in section {
-            let increase = [(frame.bass-last.bass).max(0.0), (frame.mid-last.mid).max(0.0), (frame.high-last.high).max(0.0)];
+            let increase = [(frame.kick-last.kick).max(0.0) * 2.0 + (frame.bass-last.bass).max(0.0) * 0.25, (frame.mid-last.mid).max(0.0), (frame.high-last.high).max(0.0)];
             let attack = increase.map(|x| (40.0 * x).ln_1p());
             for (i,&v) in attack.iter().enumerate() {
                 moments[i].0 += v;
@@ -153,7 +162,7 @@ impl Edge {
         let mut previous = Level::default();
         let mut onsets = Vec::with_capacity(levels.len());
         for &v in levels {
-            let rise = (v.rms - previous.rms).max(0.0) + 1.5 * (v.bass - previous.bass).max(0.0)
+            let rise = (v.rms - previous.rms).max(0.0) + 2.0 * (v.kick - previous.kick).max(0.0) + 0.5 * (v.bass - previous.bass).max(0.0)
                 + 0.65 * (v.high - previous.high).max(0.0);
             onsets.push(rise);
             previous = v;
@@ -236,9 +245,10 @@ impl Edge {
 
     fn entry_pulse(&self, first: usize, end: usize, at: f32) -> Option<Pulse> {
         let from = ((at / self.hop) as usize).clamp(first, end);
-        self.pulse(from, (from + (13.0 / self.hop) as usize).min(end))
-            .or_else(|| self.pulse(first,end))
-            .or_else(|| self.pulse(first.max(end.saturating_sub((12.0 / self.hop) as usize)),end))
+        let local = || self.pulse(from, (from + (13.0 / self.hop) as usize).min(end));
+        let global = || self.pulse(first, end);
+        let pulse = if from == first { global().or_else(local) } else { local().or_else(global) };
+        pulse.or_else(|| self.pulse(first.max(end.saturating_sub((12.0 / self.hop) as usize)), end))
     }
 
     #[cfg(test)]
@@ -277,12 +287,37 @@ impl Edge {
             .then_some(pulse.phase + order[0] as f32 * pulse.period)
     }
 
+    fn phrase_exit(&self, pulse: Pulse, end: f32, overlap: f32) -> f32 {
+        let bar = self.bar(pulse);
+        let grid = if bar.is_some() { pulse.period * 4.0 } else { pulse.period };
+        let origin = bar.unwrap_or(pulse.phase);
+        let latest = (origin + ((end - origin + 0.035) / grid).floor() * grid).min(end);
+        let earliest = (end - (overlap * 0.65).min(6.0).min(end * 0.12)).max(self.start + pulse.period * 2.0);
+        let mut chosen = latest;
+        let mut score = 0.25;
+        let mut at = latest;
+        while at >= earliest {
+            if at + pulse.period * 2.0 > self.start + self.bins.len() as f32 * self.hop {
+                at -= grid;
+                continue;
+            }
+            let before = self.level(at - pulse.period * 2.0, at);
+            let after = self.level(at, at + pulse.period * 2.0);
+            let change = (before.mid - after.mid) / before.mid.max(0.025)
+                + 0.35 * (before.rms - after.rms) / before.rms.max(0.025)
+                - 0.16 * (end - at) / grid;
+            if change > score { chosen = at; score = change; }
+            at -= grid;
+        }
+        if chosen > self.start { chosen } else { end }
+    }
+
     fn level(&self, from: f32, to: f32) -> Level {
         let bin = |s: f32| (((s - self.start) / self.hop).round() as usize).min(self.bins.len());
         let slice = &self.bins[bin(from)..bin(to)];
         let count = slice.len().max(1) as f32;
         let power = |band: fn(&Level) -> f32| (slice.iter().map(|v| band(v).powi(2)).sum::<f32>() / count).sqrt();
-        Level { rms: power(|v| v.rms), bass: power(|v| v.bass), mid: power(|v| v.mid), high: power(|v| v.high) }
+        Level { rms: power(|v| v.rms), bass: power(|v| v.bass), kick: power(|v| v.kick), mid: power(|v| v.mid), high: power(|v| v.high) }
     }
 }
 
@@ -330,7 +365,7 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
     let audible_end = out.start + out_last as f32 * out.hop;
     let file_end = out.start + out.bins.len() as f32 * out.hop;
     if (file_end - duration).abs() > 2.0 { return None; }
-    let end = if file_end - audible_end > 0.35 {
+    let mut end = if file_end - audible_end > 0.35 {
         (audible_end + 0.12).max(file_end - 2.0)
     } else { file_end };
     let intro = in_first as f32 * incoming.hop;
@@ -348,7 +383,7 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
         let r = b.period / a.period;
         if r > 1.5 { r * 0.5 } else if r < 0.7 { r * 2.0 } else { r }
     });
-    if ratio.is_some_and(|r| (r - 1.0).abs() > 0.065) {
+    if ratio.is_some_and(|r| !(0.86..=1.15).contains(&r)) {
         length = length.min((limit * 0.45).clamp(0.75, 2.0));
     }
     let mut cue = 0.0;
@@ -362,10 +397,10 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
     }
     let intro = (intro - cue).max(0.0);
     if let (Some(a), Some(b), Some(ratio)) = (outgoing, next, ratio) {
-        if (ratio - 1.0).abs() <= 0.065 {
+        if (0.86..=1.15).contains(&ratio) {
             let speed = if (ratio - 1.0).abs() > 0.002 { ratio } else { 1.0 };
             alignment = Some((a.phase - (b.phase - cue) / speed, a.period));
-            if (a.period - b.period).abs() < a.period * 0.07 {
+            if (a.period - b.period).abs() < a.period * 0.16 {
                 if let (Some(left), Some(right)) = (out.bar(a), incoming.bar(b)) {
                     alignment = Some((left - (right - cue) / speed, 4.0 * a.period));
                 }
@@ -385,6 +420,18 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
     if let Some((phase, beat)) = alignment {
         let aligned = phase + ((start - phase) / beat).ceil() * beat;
         if end - aligned >= (intro + 0.5).max(length * 0.5) { start = aligned; }
+    }
+    if let (Some(a), Some((phase, _)), Some(ratio)) = (outgoing, alignment, ratio) {
+        if (0.86..=1.15).contains(&ratio) && limit >= a.period * 4.0 {
+            let boundary = if file_end - end > 0.35 { end } else { out.phrase_exit(a, end, limit) };
+            let bar = a.period * 4.0;
+            let aligned = phase + ((boundary - limit - phase) / bar).ceil() * bar;
+            if boundary - aligned >= (limit * 0.50).max(intro + a.period * 2.0) {
+                end = boundary;
+                start = aligned;
+                length = end - start;
+            }
+        }
     }
     let mut cut_beat = None;
     if echo_ms > 0 {
@@ -413,7 +460,7 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
     let length = end - start;
     let left = out.level(start, end);
     let right = incoming.level(cue + intro, cue + (length * lock.unwrap_or(1.0)).max(intro));
-    let has_bass = |v: Level| v.bass > 0.025 && v.bass > v.rms * 0.45;
+    let has_bass = |v: Level| v.bass > 0.015 && v.bass > v.rms * 0.18;
     let bass = has_bass(left) && has_bass(right);
     let clash = out.harmony.clashes(start - out.start, end - out.start, &incoming.harmony, cue + intro, cue + length * lock.unwrap_or(1.0));
     let mids = left.mid.min(right.mid) > 0.045;
@@ -486,7 +533,10 @@ mod tests {
         let mix = plan(&out, &incoming, 14.0, 14.0, 6).unwrap();
         let beats = (mix.start + 0.08 - 0.17) / (60.0 / 127.0);
         assert!((beats - beats.round()).abs() < 0.06, "start {}", mix.start);
-        assert!((5.3..=6.01).contains(&(mix.end - mix.start)));
+        let first = (mix.start + 0.08 / mix.tempo.unwrap().ratio - 0.17) / (60.0 / 127.0);
+        assert!((first / 4.0 - (first / 4.0).round()).abs() < 0.03);
+        assert!(mix.end - mix.start >= 8.0 * 60.0 / 127.0 - 0.05);
+        assert!(mix.end - mix.start <= 6.01);
         assert!(mix.mix.bass);
     }
 
@@ -539,6 +589,46 @@ mod tests {
         assert!(cue > 1.0 && cue < 9.0);
         assert!((beats - beats.round()).abs() < 0.10, "cue {cue} at {at}");
         assert!((mix.start + (mix.end - mix.start) * mix.mix.swap - at).abs() < 0.10);
+    }
+
+    #[test]
+    fn mixes_115_and_128_bpm_for_multiple_bars_instead_of_a_two_second_fade() {
+        for (left, right) in [(115.0, 128.0), (128.0, 115.0), (90.0, 100.0), (140.0, 125.0)] {
+            let out = drums(44_100, left, 0.17);
+            let incoming = drums(48_000, right, 0.08);
+            let mix = plan(&out, &incoming, 14.0, 14.0, 9).unwrap();
+            let tempo = mix.tempo.unwrap();
+            assert!((tempo.ratio - left / right).abs() < 0.008, "{left}/{right}: {tempo:?}");
+            assert!(mix.end - mix.start >= 3.5, "{left}/{right}: {} seconds", mix.end - mix.start);
+            assert!(mix.mix.bands && mix.mix.bass && mix.mix.echo_ms == 0);
+            for beat in 1..8 {
+                let incoming_hit = 0.08 + beat as f32 * 60.0 / right;
+                let output_hit = mix.start + (incoming_hit - mix.cue) / tempo.ratio;
+                let phase = (output_hit - 0.17) * left / 60.0;
+                assert!((phase - phase.round()).abs() < 0.075, "{left}/{right}: beat {beat} phase {phase}");
+            }
+        }
+    }
+
+    #[test]
+    fn exits_on_a_section_boundary_before_a_quiet_outro() {
+        let rate = 44_100;
+        let start = 8.0;
+        let samples = ((start * rate as f32) as usize..rate as usize * 40).flat_map(|i| {
+            let t = i as f32 / rate as f32;
+            let beat = t.rem_euclid(0.5);
+            let accent = if ((t * 2.0) as usize).is_multiple_of(4) { 0.65 } else { 0.3 };
+            let drum = accent * (-beat * 25.0).exp() * (std::f32::consts::TAU * 64.0 * beat).sin();
+            let melody = if t < 36.0 { 0.3 } else { 0.02 } * (std::f32::consts::TAU * 440.0 * t).sin();
+            [drum + melody, drum - melody]
+        });
+        let out = Edge::read(samples, rate, 2, start).unwrap();
+        let incoming = drums(48_000, 120.0, 0.08);
+        let mix = plan(&out, &incoming, 40.0, 120.0, 9).unwrap();
+        assert!((35.8..36.2).contains(&mix.end), "exit {}", mix.end);
+        assert!(mix.end - mix.start > 5.5);
+        assert!(mix.tempo.is_none());
+        assert!(mix.mix.bands && mix.mix.bass);
     }
 
     #[test]

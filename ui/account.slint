@@ -462,7 +462,7 @@ export component SettingsPage inherits Rectangle {
                 }
                 SettingItem {
                     title: T.t("Плавный переход");
-                    desc: T.t("Сведение в бит. Часть тихого вступления может быть пропущена");
+                    desc: T.t("Сведение в бит с обменом басом. Начало и конец треков могут быть сокращены");
                     toggle: true;
                     on: App.crossfade;
                     clicked => { App.setting("crossfade"); }

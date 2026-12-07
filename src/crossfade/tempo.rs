@@ -85,7 +85,7 @@ mod tests {
     #[test]
     fn locks_repeated_drums_preserves_pitch_stereo_and_rejoins_the_recording() {
         let rate = 44_100;
-        for native_bpm in [116.0, 125.0] {
+        for native_bpm in [105.0, 116.0, 125.0, 139.0] {
             let tempo = Tempo { ratio: 120.0 / native_bpm, hold: 6.0, release: 2.0 };
             let (input, output) = tempo.frames(rate);
             let mut native = Vec::with_capacity(input * 2);

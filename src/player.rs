@@ -1965,7 +1965,7 @@ impl Engine {
         let duration = if self.media_seconds > 0.0 { self.media_seconds } else { current.duration_ms as f32 / 1000.0 };
         let next_duration = decoder.total_duration().map(|d| d.as_secs_f32()).unwrap_or(next.duration_ms as f32 / 1000.0);
         let pos = self.pos();
-        if duration <= 0.0 || next_duration <= 0.0 || duration - pos > 30.0 || !buf.complete() { return; }
+        if duration <= 0.0 || next_duration <= 0.0 || duration - pos > crate::crossfade::analysis::EDGE_SECONDS + 12.0 || !buf.complete() { return; }
         if !self.shuffle && matches!(self.source, Source::List { kind: ListKind::Album, .. })
             && self.list.as_ref().is_some_and(|list| list.all.windows(2).any(|pair| pair[0].id == current.id && pair[1].id == next.id)) {
             return;
@@ -2012,7 +2012,7 @@ impl Engine {
         // Следующий трек качаем под конец текущего: не держать в памяти два файла всё время.
         let near_end = {
             let s = self.shared.lock().unwrap();
-            s.duration > 0.0 && s.duration - s.position <= 45.0
+            s.duration > 0.0 && s.duration - s.position <= if self.crossfade_seconds > 0 { 60.0 } else { 45.0 }
         };
         if !near_end {
             return;
@@ -2210,6 +2210,7 @@ mod tests {
         let Ok(selection) = std::env::var("MUSIC_MIX_TRACKS") else { return };
         let items: Vec<&str> = selection.split('|').collect();
         assert_eq!(items.len(), 4);
+        let seconds = std::env::var("MUSIC_MIX_SECONDS").ok().and_then(|value| value.parse::<u8>().ok()).unwrap_or(9).clamp(3, 12);
         let mut cfg = crate::config::Config::load_settings();
         cfg.resolve_login();
         let api = Api::new(cfg.token.as_deref().unwrap_or_default());
@@ -2236,7 +2237,7 @@ mod tests {
             let edge = Edge::read(d, rate, ch, at).unwrap();
             println!("edge at {at:.2} s, BPM {:?}, RMS/bass/mid/high per second {:.2?}", edge.measured_bpm(), edge.levels());
         }
-        let probe = MixProbe::start(1, "next".into(), 6, out.clone(), next.clone(), duration, next_duration);
+        let probe = MixProbe::start(1, "next".into(), seconds, out.clone(), next.clone(), duration, next_duration);
         let ready = probe.pending.unwrap().recv_timeout(Duration::from_secs(10)).unwrap().expect("no adaptive mix");
         println!("analysis took {:?}", probe.started.elapsed());
         let plan = ready.plan;
@@ -2265,7 +2266,8 @@ mod tests {
             sum += f64::from(sample).powi(2);
         }
         println!("rendered {count} samples, peak {peak:.4}, RMS {:.3}, full-scale samples {clipped}", (sum / count as f64).sqrt());
-        assert!(peak > 0.01);
+        assert!(peak > 0.01 && peak <= 1.00001, "mixed peak {peak}");
+        assert_eq!(clipped, 0, "mixed audio clips");
 
         let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
         engine.volume = 0.0;
@@ -2279,7 +2281,7 @@ mod tests {
         engine.start_current();
         engine.play_loaded((out.clone(), Decoder::new(out.reader()).unwrap()));
         engine.prefetch = Some(("2".into(), (next.clone(), Decoder::new(next.reader()).unwrap())));
-        engine.cmd(Cmd::Crossfade(6));
+        engine.cmd(Cmd::Crossfade(seconds));
         engine.cmd(Cmd::Seek((plan.start - 1.6).max(0.0)));
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut observed = false;
