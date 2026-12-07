@@ -1,6 +1,7 @@
 pub(crate) mod analysis;
 pub(crate) mod advanced;
 mod song_map;
+mod bridge;
 mod harmony;
 pub(crate) mod models;
 mod rhythm;
@@ -32,6 +33,8 @@ pub(crate) struct Plan {
     pub lead_in: f32,
     pub cue: f32,
     pub beat: Option<f32>,
+    pub incoming_beat: Option<f32>,
+    pub tempo_mismatch: bool,
     pub key_clash: bool,
     pub mix: Mix,
     pub tempo: Option<tempo::Tempo>,
@@ -40,7 +43,7 @@ pub(crate) struct Plan {
 impl Plan {
     pub fn basic(seconds: u8, duration: f32, next_duration: f32) -> Self {
         let length = f32::from(seconds).min(duration * 0.5).min(next_duration * 0.5);
-        Self { start: duration - length, end: duration, lead_in: 0.0, cue: 0.0, beat: None, key_clash: false, tempo: None, mix: Mix::default() }
+        Self { start: duration - length, end: duration, lead_in: 0.0, cue: 0.0, beat: None, incoming_beat: None, tempo_mismatch: false, key_clash: false, tempo: None, mix: Mix::default() }
     }
 
     pub fn catch_up(&mut self, position: f32) {

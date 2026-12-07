@@ -121,9 +121,72 @@ pub(super) fn vocals(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn()
     }).collect())
 }
 
+pub(super) fn harmonic(pcm: &[f32], rate: u32, channels: usize, active: &impl Fn() -> bool) -> Result<Vec<f32>,String> {
+    if !(1..=2).contains(&channels) || rate == 0 { return Err("Неподдерживаемый формат гармонического слоя".into()); }
+    let stereo: Vec<_> = if channels == 1 { pcm.iter().flat_map(|&x| [x,x]).collect() } else { pcm.to_vec() };
+    let audio = separate(&stereo, |magnitude,frames| {
+        let time_radius = (0.18*rate as f32/HOP as f32).round().clamp(2.0,32.0) as usize;
+        let bin_radius = (90.0*SIZE as f32/rate as f32).round().clamp(2.0,32.0) as usize;
+        let mut result = vec![0.0;magnitude.len()];
+        let mut window = [0.0_f32;65];
+        for ch in 0..2 {
+            for k in 0..BINS {
+                if !active() { return Err("Расчёт перехода отменён".into()); }
+                for t in 0..frames {
+                    let count = time_radius*2+1;
+                    for (n,v) in window[..count].iter_mut().enumerate() {
+                        let at = (t as isize+n as isize-time_radius as isize).clamp(0,frames as isize-1) as usize;
+                        *v = magnitude[(ch*BINS+k)*frames+at];
+                    }
+                    let h = *window[..count].select_nth_unstable_by(time_radius,f32::total_cmp).1;
+                    let count = bin_radius*2+1;
+                    for (n,v) in window[..count].iter_mut().enumerate() {
+                        let bin = (k as isize+n as isize-bin_radius as isize).clamp(0,BINS as isize-1) as usize;
+                        *v = magnitude[(ch*BINS+bin)*frames+t];
+                    }
+                    let p = *window[..count].select_nth_unstable_by(bin_radius,f32::total_cmp).1;
+                    let i = (ch*BINS+k)*frames+t;
+                    result[i] = magnitude[i]*h*h/(h*h+4.0*p*p+1e-20);
+                }
+            }
+        }
+        Ok(result)
+    })?;
+    Ok(if channels == 1 { audio.as_chunks::<2>().0.iter().map(|p| (p[0]+p[1])*0.5).collect() } else { audio })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn harmonic_layer_keeps_tonal_music_and_suppresses_percussive_attacks() {
+        let rate = 16_000;
+        let mut state = 17_u32;
+        let input: Vec<_> = (0..rate*4).flat_map(|i| {
+            let t = i as f32/rate as f32;
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (state as f32/u32::MAX as f32-0.5)*1.2;
+            let transient = noise*(-t.rem_euclid(0.5)*100.0).exp();
+            let tone = 0.2*(std::f32::consts::TAU*440.0*t).sin();
+            [tone+transient,-tone+transient]
+        }).collect();
+        let output = harmonic(&input,rate,2,&|| true).unwrap();
+        assert_eq!(output.len(),input.len());
+        let mut tone_error = 0.0;
+        let mut original_noise = 0.0;
+        let mut remaining_noise = 0.0;
+        for (i,(a,b)) in input.as_chunks::<2>().0.iter().zip(output.as_chunks::<2>().0).enumerate().skip(8000).take(48_000) {
+            let t = i as f32/rate as f32;
+            let expected = 0.2*(std::f32::consts::TAU*440.0*t).sin();
+            tone_error += ((b[0]-b[1])*0.5-expected).powi(2);
+            original_noise += ((a[0]+a[1])*0.5).powi(2);
+            remaining_noise += ((b[0]+b[1])*0.5).powi(2);
+        }
+        assert!(tone_error/48_000.0<0.0002,"tonal distortion {}",tone_error/48_000.0);
+        assert!(remaining_noise<original_noise*0.12,"percussion ratio {}",remaining_noise/original_noise);
+        assert!(harmonic(&input,rate,2,&|| false).is_err());
+    }
 
     #[test]
     fn identity_spectral_mask_reconstructs_both_channels_and_boundaries() {

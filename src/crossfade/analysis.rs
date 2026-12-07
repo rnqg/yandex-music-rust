@@ -383,7 +383,8 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
         let r = b.period / a.period;
         if r > 1.5 { r * 0.5 } else if r < 0.7 { r * 2.0 } else { r }
     });
-    if ratio.is_some_and(|r| !(0.86..=1.15).contains(&r)) {
+    let tempo_mismatch = ratio.is_some_and(|r| !(0.86..=1.15).contains(&r));
+    if tempo_mismatch {
         length = length.min((limit * 0.45).clamp(0.75, 2.0));
     }
     let mut cue = 0.0;
@@ -499,7 +500,7 @@ pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f3
         width = (beat.period * 0.55 / active).clamp(0.035, 0.32);
     }
     let tempo = lock.map(|ratio| Tempo { ratio, hold: length, release: (outgoing.unwrap().period * 4.0).clamp(1.2, 3.0) });
-    Some(Plan { start, end, lead_in, cue, beat: outgoing.map(|p| p.period), key_clash: clash == Some(true), tempo,
+    Some(Plan { start, end, lead_in, cue, beat: outgoing.map(|p| p.period), incoming_beat: next.map(|p| p.period), tempo_mismatch, key_clash: clash == Some(true), tempo,
         mix: Mix { bass, dense: loud(left) && loud(right), bands: outgoing.is_some() && next.is_some() || mids && (clash == Some(true) || bass || left.high.min(right.high) > 0.018),
             tight_mid: echo_ms > 0 || mids && clash.unwrap_or(left.mid > left.rms * 0.68 && right.mid > right.rms * 0.68),
             hats: left.high.max(right.high) > 0.012, swap, width, echo_ms, trim: [0; 8] } })

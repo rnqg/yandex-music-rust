@@ -1,4 +1,4 @@
-use super::{analysis::{self, Edge, EDGE_SECONDS}, song_map::{self, Map}, spectral, Plan};
+use super::{analysis::{self, Edge, EDGE_SECONDS}, song_map::{self, Map}, spectral, bridge::{self, Bridge}, Plan};
 use crate::{audio_decoder::Decoder, stream::Buf};
 use rodio::Source;
 use std::{collections::HashMap, sync::Arc, time::Duration};
@@ -108,10 +108,12 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
         let (Some(out),Some(entering)) = (out.as_ref(),entering.as_ref()) else { continue };
         let Some(mut plan) = analysis::plan(out,entering,end,next_duration-base_cue,seconds) else { continue };
         plan.cue += base_cue;
+        let bridge = bridge::plan(&mut plan,seconds,position.max((end-EDGE_SECONDS).max(0.0))+0.15,next_duration,|at| a.window(at).tags.voice);
         let length = plan.end-plan.start;
         if plan.start <= position || length < 0.5 { continue; }
         let score = candidate.score + 2.5*length/f32::from(seconds) - if plan.key_clash { 0.75 } else { 0.0 }
-            + if plan.tempo.is_some() { 0.4 } else if plan.beat.is_some() { 0.2 } else { 0.0 };
+            + if plan.tempo.is_some() { 0.4 } else if plan.beat.is_some() { 0.2 } else { 0.0 }
+            - if bridge.is_some() { 0.9 } else { 0.0 };
         if score <= high { continue; }
         let left = a.window(plan.start+length*0.5);
         let right = b.window(plan.cue+length*0.5);
@@ -121,10 +123,13 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
                 style = if left.tags.voice*left.energy > right.tags.voice*right.energy { Style::VocalA } else { Style::VocalB };
             } else if matches!(style,Style::BeatFade) && plan.mix.bass { style = Style::BassSwap; }
         } else if matches!(style,Style::VocalA|Style::VocalB) { style = Style::FilterReverb; }
+        if bridge.is_some() { style = Style::FilterReverb; }
         high = score;
-        chosen = Some((plan,style));
+        chosen = Some((plan,style,bridge));
     }
-    let (plan,mut style) = chosen.ok_or("Нет подходящих участков для сведения")?;
+    let (plan,mut style,bridge) = chosen.ok_or("Нет подходящих участков для сведения")?;
+    #[cfg(test)]
+    if let Some(bridge) = bridge { println!("tempo bridge {bridge:?}, incoming beat {:?}",plan.incoming_beat); }
     #[cfg(test)]
     println!("chosen section voice/drums: outgoing {:.4}/{:.4}, incoming {:.4}/{:.4}",
         a.window(plan.start).tags.voice,a.window(plan.start).tags.drums,b.window(plan.cue).tags.voice,b.window(plan.cue).tags.drums);
@@ -149,7 +154,7 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
         else { left.get(i*left_ch+ch.min(left_ch-1)).copied().unwrap_or(0.0) }
     }})).collect();
     if plan.key_clash { style = Style::FilterReverb; }
-    let separate = !plan.key_clash && plan.beat.is_some() && length >= 3.0;
+    let separate = bridge.is_some() || !plan.key_clash && plan.beat.is_some() && length >= 3.0;
     let (va,vb) = if separate || matches!(style,Style::VocalA|Style::VocalB) {
         let va = spectral::vocals(&left,rate,channels,&active)?;
         let vb = spectral::vocals(&input,rate,channels,&active)?;
@@ -158,14 +163,22 @@ pub(crate) fn prepare(current: &Arc<Buf>, next: &Arc<Buf>, duration: f32, next_d
         let right_voice = rms(&vb)/rms(&input).max(0.001);
         #[cfg(test)]
         println!("separated vocal RMS ratios: {left_voice:.3}/{right_voice:.3}");
-        if left_voice > 0.18 && right_voice > 0.18 {
+        if bridge.is_some() {
+            style = Style::FilterReverb;
+        } else if left_voice > 0.18 && right_voice > 0.18 {
             style = if right_voice*rms(&input) >= left_voice*rms(&left)*0.8 { Style::VocalB } else { Style::VocalA };
         } else if matches!(style,Style::VocalA|Style::VocalB) {
             style = if plan.mix.bass { Style::BassSwap } else { Style::BeatFade };
         }
         (Some(va),Some(vb))
     } else { (None,None) };
-    let mixed = render(&left, &input, va.as_deref().zip(vb.as_deref()), Render { rate, channels, length, style, swap: plan.mix.swap, beat: plan.beat })?;
+    let beds = if bridge.is_some() {
+        let a: Vec<_> = left.iter().zip(va.as_ref().unwrap()).map(|(x,v)| x-v).collect();
+        let b: Vec<_> = input.iter().zip(vb.as_ref().unwrap()).map(|(x,v)| x-v).collect();
+        Some((spectral::harmonic(&a,rate,channels,&active)?,spectral::harmonic(&b,rate,channels,&active)?))
+    } else { None };
+    let layers = beds.as_ref().map(|(a,b)| (a.as_slice(),b.as_slice()));
+    let mixed = render(&left, &input, va.as_deref().zip(vb.as_deref()), layers, Render { rate, channels, length, style, swap: plan.mix.swap, beat: plan.beat, bridge })?;
     intro.replace_intro(mixed);
     Ok(Prepared { plan, intro, style })
 }
@@ -182,14 +195,22 @@ struct Render {
     style: Style,
     swap: f32,
     beat: Option<f32>,
+    bridge: Option<Bridge>,
 }
 
-fn render(a: &[f32], b: &[f32], vocals: Option<(&[f32], &[f32])>, parameters: Render) -> Result<Vec<f32>> {
-    let Render { rate, channels, length, style, swap, beat } = parameters;
+fn render(a: &[f32], b: &[f32], vocals: Option<(&[f32], &[f32])>, beds: Option<(&[f32], &[f32])>, parameters: Render) -> Result<Vec<f32>> {
+    let Render { rate, channels, length, style, swap, beat, bridge } = parameters;
     if !(1..=2).contains(&channels) || a.len() != b.len() || !a.len().is_multiple_of(channels) { return Err("Несовместимые буферы сведения".into()); }
     let (va, vb) = vocals.unwrap_or((&[], &[]));
     if matches!(style, Style::VocalA | Style::VocalB) && (va.len() != a.len() || vb.len() != b.len()) {
         return Err("Для этого перехода требуется разделение вокала".into());
+    }
+    if let Some(bridge) = bridge {
+        let vocals = vocals.ok_or("Для перехода нужны отдельные голос и сопровождение")?;
+        let beds = beds.ok_or("Для перехода нужны гармонические слои")?;
+        let mut result = bridge.render(a,b,vocals,beds,rate,channels)?;
+        limit(&mut result,rate,channels);
+        return Ok(result);
     }
     let alpha = 1.0 - (-std::f32::consts::TAU * 160.0 / rate as f32).exp();
     let mut low_a = [0.0;2];
@@ -256,6 +277,11 @@ fn render(a: &[f32], b: &[f32], vocals: Option<(&[f32], &[f32])>, parameters: Re
         for (n, line) in reverb.iter().enumerate() { rev_pos[n] = (rev_pos[n]+channels)%line.len(); }
         echo_pos = (echo_pos+channels)%echo.len();
     }
+    limit(&mut result,rate,channels);
+    Ok(result)
+}
+
+fn limit(result: &mut [f32], rate: u32, channels: usize) {
     let window = (rate as usize/100).max(1)*channels;
     let targets: Vec<_> = result.chunks(window).map(|block| {
         let peak = block.iter().map(|x| x.abs()).fold(0.0_f32, f32::max);
@@ -272,7 +298,6 @@ fn render(a: &[f32], b: &[f32], vocals: Option<(&[f32], &[f32])>, parameters: Re
             for sample in samples { *sample *= gain; }
         }
     }
-    Ok(result)
 }
 
 #[cfg(test)]
@@ -304,7 +329,7 @@ mod tests {
         let vb: Vec<_> = b.iter().map(|x| x*0.7).collect();
         let mut outputs = Vec::new();
         for style in [Style::BassSwap, Style::FilterReverb, Style::BeatFade, Style::VocalA, Style::VocalB] {
-            let out = render(&a,&b,Some((&va,&vb)),Render { rate, channels: 2, length: 2.0, style, swap: 0.5, beat: Some(0.5) }).unwrap();
+            let out = render(&a,&b,Some((&va,&vb)),None,Render { rate, channels: 2, length: 2.0, style, swap: 0.5, beat: Some(0.5), bridge: None }).unwrap();
             assert_eq!(out.len(),b.len());
             assert!(out.iter().all(|x| x.is_finite() && x.abs() < 1.0));
             for i in rate as usize * 5..out.len() { assert!((out[i]-b[i]).abs()<0.00001); }
@@ -314,6 +339,6 @@ mod tests {
             let difference: f32 = outputs[i].iter().zip(&outputs[j]).map(|(a,b)| (a-b).abs()).sum();
             assert!(difference > 100.0, "{i}, {j}: {difference}");
         }}
-        assert!(render(&a,&b,None,Render { rate, channels: 2, length: 2.0, style: Style::VocalA, swap: 0.5, beat: None }).is_err());
+        assert!(render(&a,&b,None,None,Render { rate, channels: 2, length: 2.0, style: Style::VocalA, swap: 0.5, beat: None, bridge: None }).is_err());
     }
 }

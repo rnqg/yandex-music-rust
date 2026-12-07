@@ -2300,6 +2300,13 @@ mod tests {
         if advanced { assert!(ready.style.is_some(), "advanced planner fell back to ordinary mode"); }
         let style = ready.style;
         let plan = ready.plan;
+        if let Ok(value) = std::env::var("MUSIC_MIX_MIN_SECONDS") {
+            let minimum: f32 = value.parse().unwrap();
+            assert!(plan.end-plan.start >= minimum,"transition too short: {}",plan.end-plan.start);
+        }
+        if let Ok(expected) = std::env::var("MUSIC_MIX_EXPECT_STYLE") {
+            assert_eq!(style.map(|value| format!("{value:?}")),Some(expected));
+        }
         println!("style {style:?}");
         println!("start {:.3}, end {:.3}, cue {:.3}, tempo {:?}, mix {:?}", plan.start, plan.end, plan.cue, plan.tempo, plan.mix);
         let mut from = Decoder::new(out.reader()).unwrap();
@@ -2320,12 +2327,31 @@ mod tests {
         let rate = sources.sample_rate();
         let channels = sources.channels();
         let count = ((plan.end-plan.start) * rate as f32).round() as usize * usize::from(channels);
+        let mut preview = std::env::var_os("MUSIC_MIX_PREVIEW").map(|path| {
+            use std::io::Write;
+            let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
+            let bytes = u32::try_from(count*2).unwrap();
+            file.write_all(b"RIFF").unwrap();
+            file.write_all(&(36+bytes).to_le_bytes()).unwrap();
+            file.write_all(b"WAVEfmt \x10\x00\x00\x00\x01\x00").unwrap();
+            file.write_all(&channels.to_le_bytes()).unwrap();
+            file.write_all(&rate.to_le_bytes()).unwrap();
+            file.write_all(&(rate*u32::from(channels)*2).to_le_bytes()).unwrap();
+            file.write_all(&(channels*2).to_le_bytes()).unwrap();
+            file.write_all(b"\x10\x00data").unwrap();
+            file.write_all(&bytes.to_le_bytes()).unwrap();
+            file
+        });
         let mut peak = 0.0_f32;
         let mut sum = 0.0;
         let mut clipped = 0;
         for _ in 0..count {
             let sample = sources.next().unwrap();
             assert!(sample.is_finite());
+            if let Some(file) = &mut preview {
+                use std::io::Write;
+                file.write_all(&((sample.clamp(-1.0,1.0)*32767.0).round() as i16).to_le_bytes()).unwrap();
+            }
             peak = peak.max(sample.abs());
             if sample.abs() >= 1.0 { clipped += 1; }
             sum += f64::from(sample).powi(2);
@@ -2333,7 +2359,15 @@ mod tests {
         println!("rendered {count} samples, peak {peak:.4}, RMS {:.3}, full-scale samples {clipped}", (sum / count as f64).sqrt());
         assert!(peak > 0.01 && peak <= 1.00001, "mixed peak {peak}");
         assert_eq!(clipped, 0, "mixed audio clips");
+        if let Some(mut file) = preview {
+            use std::io::Write;
+            file.flush().unwrap();
+        }
 
+        let prepared = if advanced {
+            Some(crate::crossfade::advanced::prepare(&out,&next,duration,next_duration,0.0,seconds,|| true).unwrap())
+        } else { None };
+        let late = std::env::var("MUSIC_MIX_LATE_SECONDS").ok().and_then(|value| value.parse::<f32>().ok());
         let mut engine = Engine::new(mpsc::channel().0, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
         engine.volume = 0.0;
         engine.paused = false;
@@ -2347,9 +2381,8 @@ mod tests {
         engine.play_loaded((out.clone(), Decoder::new(out.reader()).unwrap()));
         engine.prefetch = Some(("2".into(), (next.clone(), Decoder::new(next.reader()).unwrap())));
         engine.cmd(Cmd::Crossfade(seconds));
-        engine.cmd(Cmd::Seek((plan.start - 1.6).max(0.0)));
-        if advanced {
-            let mix = crate::crossfade::advanced::prepare(&out,&next,duration,next_duration,0.0,seconds,|| true).unwrap();
+        engine.cmd(Cmd::Seek((plan.start + late.unwrap_or(-1.6)).max(0.0)));
+        if let Some(mix) = prepared {
             engine.mix_probe = Some(MixProbe { gen: engine.gen, next: "2".into(), seconds, advanced: true, _life: Arc::new(()),
                 started: Instant::now(), pending: None,
                 prepared: Some(PreparedMix { plan: mix.plan, intro: Some(mix.intro), style: Some(mix.style) }) });
@@ -2375,7 +2408,8 @@ mod tests {
                 }
                 observed = true;
                 let active = engine.overlap.as_ref().unwrap();
-                assert!((active.cue - plan.cue).abs() < 0.08,
+                let expected_cue = plan.cue+late.map_or(0.0,|skip| plan.tempo.map_or(skip,|tempo| tempo.media_time(skip)));
+                assert!((active.cue - expected_cue).abs() < 0.08,
                     "unexpected fallback on device: actual cue {}, expected {}, position {}, target {}, probe {:?}",
                     active.cue, plan.cue, engine.pos(), plan.start,
                     engine.mix_probe.as_ref().map(|p| (p.started.elapsed(), p.pending.is_some(), p.prepared.as_ref().map(|m| m.plan.cue))));
