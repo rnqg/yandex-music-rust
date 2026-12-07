@@ -173,6 +173,26 @@ bash tools/macos-dmg.sh ./music-rust-macos-arm64.dmg
 
 </details>
 
+<details>
+<summary><strong>Собрать AppImage из исходников</strong></summary>
+
+Нужны Rust и системные зависимости из Linux-задания в [сценарии сборки](.github/workflows/build.yml). Официальная среда выполнения моделей включается в AppImage; устанавливать её отдельно пользователям не нужно.
+
+```bash
+music_runtime="$(mktemp -d -t music-runtime.XXXXXX)"
+rmdir "$music_runtime"
+export CARGO_TARGET_DIR="$(mktemp -d -t music-build.XXXXXX)"
+trap 'rm -rf "$music_runtime" "$CARGO_TARGET_DIR"' EXIT
+bash tools/linux-runtime.sh "$music_runtime"
+export ORT_LIB_PATH="$music_runtime/lib"
+export ORT_PREFER_DYNAMIC_LINK=1
+export LD_LIBRARY_PATH="$ORT_LIB_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo build --locked --release
+bash tools/appimage.sh "$HOME/Downloads/music-rust-linux-x86_64.AppImage"
+```
+
+</details>
+
 ## Другие платформы
 
 Версии для iOS и Android в разработке.

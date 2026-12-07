@@ -4,6 +4,9 @@ const APP_NAME: &str = "Яндекс Музыка Rust";
 
 fn main() {
     println!("cargo:rustc-env=APP_NAME={APP_NAME}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN/../lib");
+    }
     slint_build::compile_with_config(
         "ui/app.slint",
         slint_build::CompilerConfiguration::new().with_style("fluent".into()),

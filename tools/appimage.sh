@@ -32,6 +32,16 @@ curl -fsSL -o "$tool" 'https://github.com/AppImage/appimagetool/releases/downloa
 echo "ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0  $tool" | sha256sum -c --quiet
 chmod +x "$tool"
 install -Dm755 "$binary" "$appdir/usr/bin/music-rust"
+install -Dm644 LICENSE "$appdir/usr/share/doc/music-rust/LICENSE"
+install -Dm644 NOTICE "$appdir/usr/share/doc/music-rust/NOTICE"
+if ldd "$binary" | grep -q 'libonnxruntime.so'; then
+    test -n "${ORT_LIB_PATH:-}"
+    test -f "$ORT_LIB_PATH/libonnxruntime.so.1.31.0"
+    mkdir -p "$appdir/usr/lib"
+    cp -a "$ORT_LIB_PATH/"*.so* "$appdir/usr/lib/"
+    install -Dm644 "$ORT_LIB_PATH/../LICENSE" "$appdir/usr/share/doc/music-rust/ONNX-Runtime-LICENSE"
+    install -Dm644 "$ORT_LIB_PATH/../ThirdPartyNotices.txt" "$appdir/usr/share/doc/music-rust/ONNX-Runtime-NOTICES"
+fi
 install -Dm644 packaging/music-rust.desktop "$appdir/usr/share/applications/music-rust.desktop"
 for size in 16 32 48 64 128 256; do
     install -Dm644 "packaging/icons/$size.png" "$appdir/usr/share/icons/hicolor/${size}x${size}/apps/music-rust.png"

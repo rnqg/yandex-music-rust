@@ -160,6 +160,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: . -> ../../_temp/music-rust-target
+      - name: Среда выполнения моделей для Ubuntu 22.04
+        run: |
+          music_runtime="$(mktemp -d "$RUNNER_TEMP/music-runtime.XXXXXX")"
+          rmdir "$music_runtime"
+          bash tools/linux-runtime.sh "$music_runtime"
+          printf 'ORT_LIB_PATH=%s/lib\n' "$music_runtime" >> "$GITHUB_ENV"
+          printf 'ORT_PREFER_DYNAMIC_LINK=1\n' >> "$GITHUB_ENV"
+          printf 'LD_LIBRARY_PATH=%s/lib%s\n' "$music_runtime" "${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
       - run: cargo build --locked --release
       - run: cargo test --locked --release
       - name: Локальные модели расширенного автомикса
@@ -172,6 +180,12 @@ jobs:
           path: ${{ runner.temp }}/music-rust-linux-x86_64.AppImage
           archive: false
           retention-days: 1
+      - name: Очистка временной среды выполнения
+        if: always()
+        run: |
+          if [[ -n "${ORT_LIB_PATH:-}" && "$ORT_LIB_PATH" == "$RUNNER_TEMP"/music-runtime.*/lib ]]; then
+            rm -rf "${ORT_LIB_PATH%/lib}"
+          fi
 
   linux-smoke:
     if: always() && (needs.linux.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.platform == 'linux-smoke'))
