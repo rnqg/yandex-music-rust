@@ -2,7 +2,7 @@
 
 use crate::api::{Album, Api, Artist, ArtistFull, Collection, Lyrics, Playlist, Res, Search, SearchLanding, Track};
 use crate::config::log;
-use crate::player::{After, Cmd, ListKind, Player, Source};
+use crate::player::ListKind;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -11,7 +11,8 @@ pub struct ListData {
     pub kind: ListKind,
     pub title: String,
     pub covers: Vec<String>,
-    pub tracks: Vec<Track>,
+    pub tracks: Arc<[Track]>,
+    pub familiar_albums: Vec<crate::api::Card>,
     pub playlist: Option<Playlist>,
     pub album: Option<Album>,
     /// Полный список «Популярных треков» исполнителя.
@@ -33,13 +34,50 @@ pub enum Data {
 }
 
 struct Slot {
+    lyrics_track: Option<Track>,
     data: Option<Result<Arc<Data>, String>>,
     loading: bool,
     refresh_again: bool,
     at: Instant,
 }
 
+type Work = Box<dyn FnOnce() + Send>;
+
+pub(crate) fn background(task: impl FnOnce() + Send + 'static) {
+    static POOL: std::sync::LazyLock<std::sync::mpsc::Sender<Work>> = std::sync::LazyLock::new(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Work>();
+        let receive = Arc::new(Mutex::new(receive));
+        for _ in 0..6 {
+            let receive = receive.clone();
+            std::thread::spawn(move || loop {
+                let job = receive.lock().unwrap().recv();
+                match job {
+                    Ok(run) => run(),
+                    Err(_) => break,
+                }
+            });
+        }
+        send
+    });
+    let _ = POOL.send(Box::new(task));
+}
+
 type Store = Arc<Mutex<HashMap<String, Slot>>>;
+
+fn trim_store(store: &mut HashMap<String, Slot>, current: &str, limit: usize) {
+    let count = |slot: &Slot| match slot.data.as_ref().and_then(|d| d.as_ref().ok()).map(Arc::as_ref) {
+        Some(Data::List(list)) => list.tracks.len(),
+        _ => 0,
+    };
+    let mut tracks = store.values().map(count).sum::<usize>();
+    while store.len() > 80 || tracks > limit {
+        let oldest = store.iter()
+            .filter(|(k, slot)| k.as_str() != current && !slot.loading && (store.len() > 80 || count(slot) > 0))
+            .min_by_key(|(_, slot)| slot.at).map(|(key, _)| key.clone());
+        let Some(key) = oldest else { break };
+        if let Some(slot) = store.remove(&key) { tracks -= count(&slot); }
+    }
+}
 pub type Toast = Arc<Mutex<Option<(String, Instant)>>>;
 pub type Notify = Arc<dyn Fn() + Send + Sync>;
 
@@ -86,7 +124,7 @@ pub fn listeners_word(n: u64) -> String {
     format!("{} в месяц", plural(n, "слушатель", "слушателя", "слушателей"))
 }
 
-fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
+fn fetch(api: &Api, uid: &str, key: &str, track: Option<&Track>) -> Res<Data> {
     let (kind, arg) = key.split_once(':').unwrap_or((key, ""));
     match kind {
         "search" => {
@@ -101,7 +139,8 @@ fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
                 kind: ListKind::Album,
                 title: a.title.clone(),
                 covers: a.cover.iter().cloned().collect(),
-                tracks,
+                tracks: tracks.into(),
+                familiar_albums: Vec::new(),
                 playlist: None,
                 album: Some(a),
                 artist: None,
@@ -114,7 +153,8 @@ fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
                     kind: ListKind::Playlist,
                     title: p.title.clone(),
                     covers: p.covers.clone(),
-                    tracks,
+                    tracks: tracks.into(),
+                    familiar_albums: Vec::new(),
                     playlist: Some(p),
                     album: None,
                     artist: None,
@@ -126,27 +166,34 @@ fn fetch(api: &Api, uid: &str, key: &str) -> Res<Data> {
                 kind: ListKind::Likes,
                 title: "Мне нравится".into(),
                 covers: api.likes_cover(uid).into_iter().collect(),
-                tracks,
+                tracks: tracks.into(),
+                familiar_albums: Vec::new(),
                 playlist: None,
                 album: None,
                 artist: None,
             })
         }),
-        "artist-tracks" => {
+        "artist-tracks" | "familiar" => {
             let info = api.get_raw(&format!("/artists/{arg}/info"))?;
             let a = info.get("artist").and_then(crate::api::parse_artist).ok_or("нет данных об исполнителе")?;
+            let (tracks, familiar_albums) = if kind == "familiar" {
+                api.familiar(arg)?
+            } else {
+                (api.artist_tracks(arg)?, Vec::new())
+            };
             Ok(Data::List(ListData {
                 kind: ListKind::Artist,
                 title: a.name.clone(),
                 covers: a.cover.iter().cloned().collect(),
-                tracks: api.artist_tracks(arg)?,
+                tracks: tracks.into(),
+                familiar_albums,
                 playlist: None,
                 album: None,
                 artist: Some(a),
             }))
         }
         "playlists" => api.playlists(uid).map(Data::Playlists),
-        "lyrics" => api.lyrics(arg).map(Data::Lyrics),
+        "lyrics" => api.lyrics(track.ok_or("нет метаданных трека")?).map(Data::Lyrics),
         "collection" => api.collection(uid).map(Data::Collection),
         "history" => crate::history::load(api).map(Data::History),
         "skeleton" => {
@@ -171,60 +218,94 @@ impl Net {
         Net { api, uid, store: Default::default(), notify, toast: Default::default() }
     }
 
+    pub fn same_session(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.store, &other.store)
+    }
+
+    pub fn invalidate_idle(&self, key: &str) {
+        let cache_key = Self::cache_key(key);
+        let mut store = self.store.lock().unwrap();
+        if let Some(slot) = store.get_mut(cache_key.as_ref()) {
+            if slot.loading { slot.refresh_again = true; } else { store.remove(cache_key.as_ref()); }
+        }
+    }
+
+    pub fn retry_failed(&self, key: &str) {
+        let cache_key = Self::cache_key(key);
+        let mut store = self.store.lock().unwrap();
+        if store.get(cache_key.as_ref()).is_some_and(|s| !s.loading && matches!(s.data, Some(Err(_)))) {
+            store.remove(cache_key.as_ref());
+        }
+    }
+
+    fn cache_key(key: &str) -> std::borrow::Cow<'_, str> {
+        if matches!(key.split(':').next(), Some("album" | "lyrics" | "playlist" | "likes" | "familiar")) {
+            format!("{key}@{}", crate::anticensor::revision()).into()
+        } else {
+            key.into()
+        }
+    }
+
     /// None — ещё грузится.
     pub fn get(&self, key: &str) -> Option<Result<Arc<Data>, String>> {
+        self.get_with_track(key, None)
+    }
+
+    pub fn get_with_track(&self, key: &str, track: Option<&Track>) -> Option<Result<Arc<Data>, String>> {
         let mut st = self.store.lock().unwrap();
-        if let Some(s) = st.get_mut(key) {
-            s.at = Instant::now();
-            return s.data.clone();
-        }
-        st.insert(key.to_string(), Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
-        if st.len() > 80 {
-            let oldest = st.iter().filter(|(_, s)| !s.loading).min_by_key(|(_, s)| s.at).map(|(k, _)| k.clone());
-            if let Some(k) = oldest {
-                st.remove(&k);
+        let cache_key = Self::cache_key(key);
+        if let Some(s) = st.get_mut(cache_key.as_ref()) {
+            if s.loading || !matches!(s.data, Some(Err(_))) || s.at.elapsed().as_secs() < 15 {
+                if !matches!(s.data, Some(Err(_))) { s.at = Instant::now(); }
+                return s.data.clone();
             }
         }
+        st.insert(cache_key.to_string(), Slot { lyrics_track: track.cloned(), data: None, loading: true, refresh_again: false, at: Instant::now() });
         drop(st);
-        self.load(key);
+        self.load(key, cache_key.into_owned(), track.cloned());
         None
     }
 
     /// Есть ли ключ в кэше (загружен или грузится), без запроса.
     pub fn peek(&self, key: &str) -> Option<()> {
-        self.store.lock().unwrap().contains_key(key).then_some(())
+        self.store.lock().unwrap().contains_key(Self::cache_key(key).as_ref()).then_some(())
     }
 
     pub fn is_loading(&self, key: &str) -> bool {
-        self.store.lock().unwrap().get(key).is_some_and(|slot| slot.loading)
+        self.store.lock().unwrap().get(Self::cache_key(key).as_ref()).is_some_and(|slot| slot.loading)
     }
 
     pub fn refresh(&self, key: &str) {
         let mut st = self.store.lock().unwrap();
-        match st.get_mut(key) {
+        let cache_key = Self::cache_key(key);
+        let track = match st.get_mut(cache_key.as_ref()) {
             Some(s) if s.loading => { s.refresh_again = true; return; }
-            Some(s) => s.loading = true,
+            Some(s) => { s.loading = true; s.lyrics_track.clone() }
             None => return,
-        }
+        };
         drop(st);
-        self.load(key);
+        self.load(key, cache_key.into_owned(), track);
     }
 
-    fn load(&self, key: &str) {
+    fn load(&self, key: &str, cache_key: String, track: Option<Track>) {
         let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
-        std::thread::spawn(move || loop {
-            let res = fetch(&api, &uid, &key).map(Arc::new);
+        background(move || loop {
+            let res = fetch(&api, &uid, &key, track.as_ref()).map(Arc::new);
             if let Err(e) = &res {
                 log(format!("{key}: {e}"));
             }
             let mut st = store.lock().unwrap();
-            let slot = st.entry(key.clone()).or_insert(Slot { data: None, loading: true, refresh_again: false, at: Instant::now() });
+            let Some(slot) = st.get_mut(&cache_key) else { return };
             match (&slot.data, res) {
                 (Some(Ok(_)), Err(_)) => {}
                 (_, res) => slot.data = Some(res),
             }
             if std::mem::take(&mut slot.refresh_again) { continue; }
+            slot.at = Instant::now();
             slot.loading = false;
+            if st.len() > 80 || matches!(st[&cache_key].data.as_ref(), Some(Ok(d)) if matches!(d.as_ref(), Data::List(_))) {
+                trim_store(&mut st, &cache_key, 20_000);
+            }
             drop(st);
             notify();
             break;
@@ -236,28 +317,10 @@ impl Net {
         (self.notify)();
     }
 
-    /// «Слушать» у исполнителя: все его треки по кругу, начиная с `start`.
-    pub fn play_artist(&self, player: &Player, id: &str, name: &str, start: Option<String>) {
-        let (api, player, id, name, me) = (self.api.clone(), player.clone(), id.to_string(), name.to_string(), self.clone());
-        std::thread::spawn(move || match api.artist_tracks(&id) {
-            Ok(tracks) => {
-                let row = start.and_then(|s| tracks.iter().position(|t| t.id == s));
-                player.send(Cmd::PlayList {
-                    source: Source::List { kind: ListKind::Artist, id, title: name },
-                    tracks,
-                    start: row.unwrap_or(0),
-                    selected: row.is_some(),
-                    after: After::Loop,
-                });
-            }
-            Err(e) => me.say(format!("Не удалось загрузить треки исполнителя: {e}")),
-        });
-    }
-
     /// `what` — название для тоста: трек, альбом или плейлист целиком.
     pub fn add_to_playlist(&self, pl: &Playlist, tracks: Vec<Track>, what: String) {
         let (me, pl) = (self.clone(), pl.clone());
-        std::thread::spawn(move || match me.api.add_to_playlist(&me.uid, &pl.kind, &tracks) {
+        background(move || match me.api.add_to_playlist(&me.uid, &pl.kind, &tracks) {
             Ok(()) => {
                 me.say(format!("«{what}» добавлен в «{}»", pl.title));
                 me.refresh(&format!("playlist:{}:{}", pl.uid, pl.kind));
@@ -272,6 +335,38 @@ impl Net {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_discards_only_failures_and_sessions_are_isolated() {
+        let api = Api::new("");
+        let net = Net::new(api.clone(), "1".into(), Arc::new(|| {}));
+        assert!(net.same_session(&net.clone()));
+        assert!(!net.same_session(&Net::new(api, "1".into(), Arc::new(|| {}))));
+        let key = Net::cache_key("album:42").into_owned();
+        net.store.lock().unwrap().insert(key, Slot {
+            lyrics_track:None, data:Some(Err("offline".into())), loading:false, refresh_again:false, at:Instant::now(),
+        });
+        assert!(matches!(net.get("album:42"), Some(Err(_))));
+        net.retry_failed("album:42");
+        assert!(net.peek("album:42").is_none());
+    }
+
+    #[test]
+    fn list_cache_keeps_recent_results_and_active_loads() {
+        let mut store = HashMap::new();
+        for key in ["old", "new", "loading"] {
+            let item = Data::List(ListData {
+                kind:ListKind::Likes, title:String::new(), covers:vec![], familiar_albums:vec![],
+                tracks:vec![crate::api::parse_track(&serde_json::json!({"id":1,"title":"A"})).unwrap()].into(),
+                album:None, playlist:None, artist:None,
+            });
+            store.insert(key.to_string(), Slot {
+                lyrics_track:None, data:Some(Ok(Arc::new(item))), loading:key == "loading", refresh_again:false, at:Instant::now(),
+            });
+        }
+        trim_store(&mut store, "new", 1);
+        assert!(store.contains_key("loading") && store.contains_key("new") && !store.contains_key("old"));
+    }
 
     #[test]
     fn words() {

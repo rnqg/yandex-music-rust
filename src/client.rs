@@ -9,8 +9,6 @@ use std::sync::OnceLock;
 /// Адрес API Музыки.
 pub const API_BASE: &str = "https://api.music.yandex.net";
 
-/// OAuth-приложение Яндекс Музыки для Android: им пользуются сторонние клиенты.
-/// Вход — по коду устройства на ya.ru/device.
 pub const OAUTH_CLIENT_ID: &str = "23cabbbdc6cd418abb4b39c32c41195d";
 pub const OAUTH_CLIENT_SECRET: &str = "53bc75238f0c4d08a118e51fe9203300";
 pub const OAUTH_BASE: &str = "https://oauth.yandex.ru";

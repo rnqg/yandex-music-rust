@@ -174,6 +174,10 @@ impl<S: Source<Item = f32>> Eq<S> {
         eq
     }
 
+    pub(crate) fn handoff(&mut self, previous: crate::crossfade::Control) {
+        self.fade.handoff(previous);
+    }
+
     fn refresh(&mut self) {
         let v = self.params.version.load(Ordering::Acquire);
         if v == self.version {

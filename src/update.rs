@@ -20,9 +20,8 @@ pub static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
 pub const AVAILABLE: bool = !REPOSITORY.is_empty() && option_env!("MUSIC_RUST_PUBLIC_UPDATES").is_some();
 
-/// Страница GitHub со всеми изменениями между запущенной версией и новой.
-pub fn changes_url(version: &str) -> String {
-    format!("{}/compare/v{}...v{version}", env!("CARGO_PKG_REPOSITORY"), env!("CARGO_PKG_VERSION"))
+pub fn releases_url() -> String {
+    format!("{REPOSITORY}/releases")
 }
 
 /// Аргумент, с которым обновлённый exe ждёт, пока закроется старый.

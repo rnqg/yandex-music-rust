@@ -6,6 +6,7 @@ use std::{sync::Arc, time::Duration};
 struct Intro {
     pcm: Arc<Vec<f32>>,
     offset: usize,
+    alignment: Option<crate::crossfade::Alignment>,
 }
 use symphonia::core::{
     audio::SampleBuffer,
@@ -48,14 +49,38 @@ impl Decoder {
         Ok(source)
     }
 
+    pub(crate) fn use_duration_hint(&mut self, millis: u32) {
+        if self.duration.is_none() && millis > 0 {
+            self.duration = Some(Duration::from_millis(u64::from(millis)));
+        }
+    }
+
     pub(crate) fn match_tempo(mut self, tempo: crate::crossfade::tempo::Tempo) -> Option<Self> {
         if self.channels > 2 || !(8_000..=96_000).contains(&self.rate) { return None; }
         let channels = usize::from(self.channels);
         let (frames, _) = tempo.frames(self.rate);
-        let samples: Vec<_> = self.by_ref().take(frames.checked_mul(channels)?).collect();
-        let intro = tempo.render(&samples, self.rate, channels)?;
-        self.intro = Some(Intro { pcm: Arc::new(intro), offset: 0 });
+        let prefix = frames.checked_mul(channels)?;
+        let lookahead = if tempo.ramp_offset.is_some() { self.rate as usize / 6 } else { 0 };
+        let count = prefix.checked_add(lookahead * channels)?;
+        let samples: Vec<_> = self.by_ref().take(count).collect();
+        let mut intro = tempo.render_prefix(&samples, self.rate, channels)?;
+        intro.extend_from_slice(&samples[prefix..]);
+        self.intro = Some(Intro { pcm: Arc::new(intro), offset: 0, alignment: None });
         Some(self)
+    }
+
+    pub(crate) fn replace_intro(&mut self, mut pcm: Vec<f32>) {
+        if let Some(intro) = &self.intro { pcm.extend_from_slice(&intro.pcm[intro.offset..]); }
+        self.intro = Some(Intro { pcm: Arc::new(pcm), offset: 0, alignment: None });
+    }
+
+    pub(crate) fn skip_intro(&mut self, seconds: f32, alignment: crate::crossfade::Alignment) -> bool {
+        let count = (seconds * self.rate as f32).round() as usize * usize::from(self.channels);
+        let Some(intro) = &mut self.intro else { return false };
+        if count >= intro.pcm.len()-intro.offset { return false; }
+        intro.offset += count;
+        intro.alignment = Some(alignment);
+        true
     }
 
     pub(crate) fn preview_intro(&mut self, prepared: &Self) {
@@ -97,6 +122,10 @@ impl Iterator for Decoder {
 
     fn next(&mut self) -> Option<f32> {
         if let Some(intro) = &mut self.intro {
+            if let Some(alignment) = intro.alignment.take() {
+                let channels = usize::from(self.channels);
+                intro.offset = alignment.align(self.rate, intro.offset / channels, intro.pcm.len() / channels) * channels;
+            }
             if let Some(&sample) = intro.pcm.get(intro.offset) { intro.offset += 1; return Some(sample); }
             self.intro = None;
         }
@@ -123,14 +152,16 @@ impl Source for Decoder {
         let channels = usize::from(self.channels);
         let channel = self.intro.as_ref().map_or(self.offset % channels, |intro| intro.offset % channels);
         let position = self.duration.map_or(position, |d| position.min(d.saturating_sub(Duration::from_millis(1))));
-        let to = SeekTo::Time { time: position.into(), track_id: Some(self.track_id) };
+        let target = self.time_base.map(|base| base.calc_timestamp(position.into()));
+        let from = if target.is_some() { position.saturating_sub(Duration::from_millis(200)) } else { position };
+        let to = SeekTo::Time { time: from.into(), track_id: Some(self.track_id) };
         let map_err = |err| SeekError::Other(Box::new(err));
         let seek = self.format.seek(SeekMode::Accurate, to).map_err(map_err)?;
         self.intro = None;
         self.codec.reset();
         self.offset = self.samples.as_ref().map_or(0, |buf| buf.samples().len());
         self.ended = true;
-        self.fill(Some(seek.required_ts)).map_err(map_err)?;
+        self.fill(Some(target.unwrap_or(seek.required_ts))).map_err(map_err)?;
         self.ended = false;
         self.offset += channel.min(usize::from(self.channels) - 1);
         Ok(())

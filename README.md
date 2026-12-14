@@ -1,5 +1,7 @@
 <div align="center">
 
+**Русский** · [English](README.en.md)
+
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/showcase/hero.webp">
   <img src="docs/showcase/hero.gif" width="100%" alt="Яндекс Музыка Rust. Независимый плеер для Windows, macOS и Linux.">

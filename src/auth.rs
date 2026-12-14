@@ -1,12 +1,8 @@
-//! Вход в аккаунт Яндекса по коду устройства: приложение показывает код,
-//! пользователь вводит его на ya.ru/device в любом браузере, приложение получает токен.
-
 use crate::client::{OAUTH_BASE, OAUTH_CLIENT_ID, OAUTH_CLIENT_SECRET};
 use crate::{api::{Account, AccountError}, config::Config};
 use serde_json::Value;
 use std::time::Duration;
 
-/// Права токена, которые просим при входе.
 const SCOPE: &str = "music:content music:read music:write";
 
 pub struct DeviceCode {
@@ -29,10 +25,8 @@ pub enum RefreshError {
 }
 
 pub enum Poll {
-    /// Пользователь ещё не ввёл код.
     Pending,
     Done(Token),
-    /// Код истёк или вход отклонён — нужен новый код.
     Failed(String),
 }
 
@@ -40,6 +34,7 @@ fn client() -> reqwest::blocking::Client {
     reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("http client")
 }
@@ -56,7 +51,7 @@ pub fn device_id() -> String {
     let path = crate::config::dir().join("device");
     if let Ok(id) = std::fs::read_to_string(&path) {
         let id = id.trim().to_string();
-        if id.len() == 32 {
+        if id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
             return id;
         }
     }
@@ -73,7 +68,6 @@ pub fn device_id() -> String {
 pub fn device_code() -> Result<DeviceCode, String> {
     let id = device_id();
     let host = crate::sys::hostname().unwrap_or_else(|| "PC".into());
-    // Это имя Яндекс показывает при вводе кода и в списке устройств аккаунта.
     let name = format!("{} ({host})", env!("APP_NAME"));
     let v = post(
         &[("client_id", OAUTH_CLIENT_ID), ("device_id", &id), ("device_name", &name), ("scope", SCOPE)],
@@ -111,7 +105,6 @@ pub fn poll(device_code: &str) -> Poll {
         "/token",
     ) {
         Ok(v) => v,
-        // Сеть мигнула — спросим ещё раз на следующем шаге.
         Err(_) => return Poll::Pending,
     };
     if let Some(t) = token_from(&v) {
@@ -208,10 +201,7 @@ mod tests {
 
     #[test]
     fn expired_access_is_replaced_before_checking_account() {
-        let mut cfg = Config::default();
-        cfg.token = Some("expired".into());
-        cfg.refresh_token = Some("saved-refresh".into());
-        cfg.token_expires = Some(10);
+        let mut cfg = Config::test_session(Some("expired"), "saved-refresh", Some(10));
         let (changed, result) = prepare_account(&mut cfg, 20, |key| {
             assert_eq!(key, "saved-refresh");
             Ok(renewed(Some("rotated-refresh")))
@@ -228,9 +218,7 @@ mod tests {
 
     #[test]
     fn unauthorized_access_without_expiration_renews_once() {
-        let mut cfg = Config::default();
-        cfg.token = Some("expired".into());
-        cfg.refresh_token = Some("saved-refresh".into());
+        let mut cfg = Config::test_session(Some("expired"), "saved-refresh", None);
         let attempts = std::cell::Cell::new(0);
         let (changed, result) = prepare_account(&mut cfg, 20, |_| {
             attempts.set(attempts.get() + 1);
@@ -245,8 +233,7 @@ mod tests {
 
     #[test]
     fn temporary_refresh_error_preserves_saved_login_for_retry() {
-        let mut cfg = Config::default();
-        cfg.refresh_token = Some("saved-refresh".into());
+        let mut cfg = Config::test_session(None, "saved-refresh", None);
         let (changed, result) = prepare_account(&mut cfg, 20, |_| {
             Err(RefreshError::Unavailable("offline".into()))
         }, |_| panic!("there is no access token"));
@@ -257,10 +244,7 @@ mod tests {
 
     #[test]
     fn rejected_refresh_can_fall_back_to_current_access() {
-        let mut cfg = Config::default();
-        cfg.token = Some("valid".into());
-        cfg.refresh_token = Some("revoked-refresh".into());
-        cfg.token_expires = Some(60);
+        let mut cfg = Config::test_session(Some("valid"), "revoked-refresh", Some(60));
         let (changed, result) = prepare_account(&mut cfg, 20, |_| Err(RefreshError::Rejected), |key| {
             assert_eq!(key, "valid");
             Ok(account())

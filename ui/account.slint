@@ -397,6 +397,28 @@ export component SettingsPage inherits Rectangle {
                     color: Theme.controls-color-primary-text-enabled-variant;
                 }
                 SettingItem {
+                    title: T.t("Анти-цензура");
+                    desc: App.allow-explicit ? T.t("Включать версию без цензуры, если она есть") : T.t("Для замены включите «Треки 18+» в профиле");
+                    toggle: true;
+                    on: App.anticensor;
+                    clicked => { App.setting("anticensor"); }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    alignment: start;
+                    PillButton {
+                        text: App.catalog-updating ? T.t("Обновление…") : T.t("Обновить каталог");
+                        height: 32px;
+                        clicked => { App.setting("update-catalog"); }
+                    }
+                    Text {
+                        text: T.t("Треков в каталоге") + " · " + App.catalog-count;
+                        vertical-alignment: center;
+                        color: Theme.controls-color-primary-text-enabled;
+                        font-size: 13px;
+                    }
+                }
+                SettingItem {
                     title: T.t("Без повторов в Моей волне");
                     desc: T.t("Один и тот же трек может вернуться через 24 часа");
                     toggle: true;
@@ -440,7 +462,7 @@ export component SettingsPage inherits Rectangle {
                 }
                 SettingItem {
                     title: T.t("Плавный переход");
-                    desc: T.t("Сведение в бит. Часть тихого вступления может быть пропущена");
+                    desc: T.t("Сведение в бит с обменом басом. Начало и конец треков могут быть сокращены");
                     toggle: true;
                     on: App.crossfade;
                     clicked => { App.setting("crossfade"); }
@@ -448,12 +470,28 @@ export component SettingsPage inherits Rectangle {
                 if App.crossfade: HorizontalLayout {
                     spacing: 8px;
                     alignment: start;
-                    for seconds in [3, 6, 9, 12]: PillButton {
+                    for seconds in [3, 6, 9, 12, 24]: PillButton {
                         text: seconds + " с";
                         height: 32px;
                         primary: seconds == App.crossfade-seconds;
                         clicked => { App.set-crossfade-seconds(seconds); }
                     }
+                }
+                if App.crossfade: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    for mode in [false, true]: PillButton {
+                        text: mode ? "AutoMix Studio" : "AutoMix Standard";
+                        height: 32px;
+                        primary: mode == App.advanced-automix;
+                        clicked => { if (mode != App.advanced-automix) { App.setting("advanced-automix"); } }
+                    }
+                }
+                if App.crossfade: Text {
+                    text: App.advanced-automix ? App.automix-status : T.t("Studio загрузит модели для разделения треков · 441 МБ");
+                    color: Theme.controls-color-secondary-on-outline-enabled;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
                 for artist in App.blocked-artists: SettingItem {
                     title: artist.text;
@@ -493,6 +531,11 @@ export component SettingsPage inherits Rectangle {
                 toggle: true;
                 on: App.check-updates;
                 clicked => { App.setting("check-updates"); }
+            }
+            if App.project-repository != "": SettingItem {
+                title: T.t("Релизы на GitHub");
+                desc: App.update-version != "" ? T.t("Доступна версия ") + App.update-version : T.t("Версии и список изменений");
+                clicked => { App.setting("project-releases"); }
             }
             SettingItem {
                 title: T.t("Выйти из аккаунта");
@@ -575,7 +618,6 @@ export component AboutDialog inherits Rectangle {
     }
 }
 
-// Вход: код устройства для ya.ru/device. Окно поверх приложения, пока нет токена.
 export component LoginScreen inherits Rectangle {
     background: Theme.background-color-primary-enabled-basic;
     property <brush> ink: Theme.controls-color-primary-text-enabled-variant;
