@@ -477,12 +477,21 @@ export component SettingsPage inherits Rectangle {
                         clicked => { App.set-crossfade-seconds(seconds); }
                     }
                 }
-                if App.crossfade: SettingItem {
-                    title: T.t("Расширенный автомикс");
-                    desc: App.advanced-automix ? App.automix-status : T.t("При включении — загрузка 52 МБ. Разделение вокала");
-                    toggle: true;
-                    on: App.advanced-automix;
-                    clicked => { App.setting("advanced-automix"); }
+                if App.crossfade: HorizontalLayout {
+                    spacing: 8px;
+                    alignment: start;
+                    for mode in [false, true]: PillButton {
+                        text: mode ? "AutoMix Studio" : "AutoMix Standard";
+                        height: 32px;
+                        primary: mode == App.advanced-automix;
+                        clicked => { if (mode != App.advanced-automix) { App.setting("advanced-automix"); } }
+                    }
+                }
+                if App.crossfade: Text {
+                    text: App.advanced-automix ? App.automix-status : T.t("Studio загрузит модели для разделения треков · 441 МБ");
+                    color: Theme.controls-color-secondary-on-outline-enabled;
+                    font-size: 13px;
+                    wrap: word-wrap;
                 }
                 for artist in App.blocked-artists: SettingItem {
                     title: artist.text;

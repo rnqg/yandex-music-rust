@@ -1,10 +1,14 @@
 pub(crate) mod analysis;
 pub(crate) mod advanced;
 mod song_map;
+mod articulation;
 mod arrangement;
+mod beats;
 mod bridge;
 mod harmony;
+mod listening;
 mod meter;
+mod dynamics;
 pub(crate) mod models;
 mod rhythm;
 mod spectral;
@@ -42,12 +46,13 @@ pub(crate) struct Plan {
     pub mix: Mix,
     pub tempo: Option<tempo::Tempo>,
     pub outgoing_tempo: Option<tempo::Tempo>,
+    pub vocal_entry: Option<f32>,
 }
 
 impl Plan {
     pub fn basic(seconds: u8, duration: f32, next_duration: f32) -> Self {
         let length = f32::from(seconds).min(duration * 0.5).min(next_duration * 0.5);
-        Self { start: duration - length, end: duration, lead_in: 0.0, cue: 0.0, beat: None, incoming_beat: None, meter: 4, tempo_mismatch: false, key_clash: false, tempo: None, outgoing_tempo: None, mix: Mix::default() }
+        Self { start: duration - length, end: duration, lead_in: 0.0, cue: 0.0, beat: None, incoming_beat: None, meter: 4, tempo_mismatch: false, key_clash: false, tempo: None, outgoing_tempo: None, vocal_entry: None, mix: Mix::default() }
     }
 
     pub fn catch_up(&mut self, position: f32) {
@@ -79,9 +84,41 @@ impl Plan {
 pub struct FadeControl {
     command: AtomicU64,
     trim: AtomicU64,
+    frame: AtomicU64,
+    correction: AtomicU64,
+}
+
+#[derive(Clone)]
+pub(crate) struct Alignment {
+    pub previous: Control,
+    pub next: Control,
+    pub cue: f32,
+    pub tempo: Option<tempo::Tempo>,
+    pub start: f32,
+    pub outgoing: Option<tempo::Tempo>,
+}
+
+impl Alignment {
+    pub fn align(&self, rate: u32, offset: usize, total: usize) -> usize {
+        let stamp = self.previous.frame.load(Ordering::Acquire);
+        if stamp == 0 || self.previous.command.load(Ordering::Acquire) != ARMED { return offset; }
+        let seconds = f64::from_bits(stamp);
+        let media = self.tempo.map_or(seconds, |curve| f64::from(curve.media_time(seconds as f32)));
+        let elapsed = (media + f64::from(self.cue) - f64::from(self.start)).max(0.0);
+        let output = self.outgoing.map_or(elapsed, |curve| f64::from(curve.output_time(elapsed as f32)));
+        let frame = (output * f64::from(rate)).round() as usize;
+        if frame >= total || frame.abs_diff(offset) > rate as usize / 10 { return offset; }
+        let delta = (frame as f64 - offset as f64) / f64::from(rate);
+        self.next.correction.store(delta.to_bits(), Ordering::Release);
+        frame
+    }
 }
 
 impl FadeControl {
+    pub(crate) fn correction(&self) -> f32 {
+        f64::from_bits(self.correction.load(Ordering::Acquire)) as f32
+    }
+
     pub fn start(&self, ms: i32, lead_ms: u16, mix: Mix) {
         let quantize = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u64;
         let word = u64::from(ms.unsigned_abs().clamp(1, 65_535)) | (u64::from(ms < 0) << 16)
@@ -95,7 +132,11 @@ impl FadeControl {
     pub fn reset(&self) { self.command.store(0, Ordering::Release); }
 }
 
+const ARMED: u64 = 1 << 31;
+const RETIRE: u64 = ARMED | (1 << 18) | (1 << 16) | 10;
+
 pub struct Envelope {
+    previous: Option<Control>,
     pub echo_ms: u16,
     pub echo_send: f32,
     pub echo_wet: f32,
@@ -108,6 +149,7 @@ pub struct Envelope {
     command: u64,
     wait_frames: u32,
     frames_to_poll: u8,
+    frames: u64,
     rate: f64,
     phase: f64,
     step: f64,
@@ -123,14 +165,30 @@ impl Envelope {
         let word = control.command.load(Ordering::Acquire);
         let incoming = word != 0 && word & (1 << 16) == 0;
         let phase = if incoming { 0.0 } else { 1.0 };
-        Self { control, command: u64::MAX, wait_frames: 0, frames_to_poll: 0, rate: rate.max(1) as f64, phase,
+        Self { control, previous:None, command: u64::MAX, wait_frames: 0, frames_to_poll: 0, frames: 0, rate: rate.max(1) as f64, phase,
             step: 0.0, gain: phase as f32, mix: Mix::default(), outgoing: false, low_delta: 0.0, mid_delta: 0.0, echo_ms: 0, echo_send: 0.0, echo_wet: 0.0, headroom: 1.0, trim_pos: 0.0, trim_step: 0.0, trim_edge: 0.0, guard: false }
+    }
+
+    pub(crate) fn handoff(&mut self, previous: Control) {
+        previous.trim.store(0, Ordering::Relaxed);
+        previous.frame.store(0, Ordering::Relaxed);
+        previous.command.store(ARMED, Ordering::Release);
+        self.previous = Some(previous);
     }
 
     #[inline]
     pub fn frame(&mut self) -> f32 {
-        if self.frames_to_poll == 0 {
-            let command = self.control.command.load(Ordering::Acquire);
+        if let Some(previous)=self.previous.take() {
+            let _=previous.command.compare_exchange(ARMED,RETIRE,Ordering::AcqRel,Ordering::Relaxed);
+        }
+        let pending=self.control.command.load(Ordering::Relaxed);
+        if pending == ARMED {
+            self.control.frame.store((self.frames as f64 / self.rate).to_bits(), Ordering::Release);
+        }
+        self.frames += 1;
+        if self.frames_to_poll == 0 || pending==RETIRE && self.command!=RETIRE {
+            let word = self.control.command.load(Ordering::Acquire);
+            let command = if word==ARMED {0} else {word};
             if command != self.command {
                 self.command = command;
                 if command != 0 {
@@ -219,6 +277,37 @@ impl Envelope {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn studio_retires_the_old_signal_only_when_the_first_new_frame_arrives() {
+        for rate in [8000,44100,48000,96000] {
+            let a=Control::default();
+            let b=Control::default();
+            let mut first=Envelope::new(a.clone(),rate);
+            b.start(10,0,Mix{dense:true,..Mix::default()});
+            let mut next=Envelope::new(b,rate);
+            next.handoff(a);
+            for _ in 0..333 { assert_eq!(first.frame(),1.0); }
+            for _ in 0..rate/50 {
+                let left=next.frame();
+                let right=first.frame();
+                assert!((left+right-1.0).abs()<0.00001);
+            }
+            assert_eq!(first.frame(),0.0);
+            assert_eq!(next.frame(),1.0);
+        }
+    }
+
+    #[test]
+    fn cancelled_studio_handoff_cannot_mute_a_new_seek() {
+        let control=Control::default();
+        let mut current=Envelope::new(control.clone(),44100);
+        let mut abandoned=Envelope::new(Control::default(),44100);
+        abandoned.handoff(control.clone());
+        control.reset();
+        abandoned.frame();
+        for _ in 0..1000 {assert_eq!(current.frame(),1.0);}
+    }
 
     #[test]
     fn equal_power_transition_reaches_both_endpoints_at_the_sample_rate() {

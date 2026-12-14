@@ -8,12 +8,29 @@ pub(super) struct Window {
     pub at: f32,
     pub energy: f32,
     pub change: f32,
+    pub attack: f32,
     pub tags: models::Tags,
     pub section: Section,
 }
 
 pub(super) struct Map {
     pub windows: Vec<Window>,
+}
+
+fn channel_level(samples: &[f32], channels: usize, rate: u32, first: usize, last: usize) -> f32 {
+    let frames = samples.len() / channels;
+    let start = (first * rate as usize / 16_000).min(frames);
+    let end = (last * rate as usize).div_ceil(16_000).min(frames);
+    if end <= start {
+        return 0.0;
+    }
+    let mut power = [0.0_f32; 2];
+    for frame in samples[start * channels..end * channels].chunks_exact(channels) {
+        for (sum, &x) in power.iter_mut().zip(frame) {
+            *sum += x * x;
+        }
+    }
+    (power[0].max(power[1]) / (end - start) as f32).sqrt()
 }
 
 type Cache = VecDeque<(Weak<Buf>, Arc<Map>)>;
@@ -39,6 +56,7 @@ pub(super) fn read(buffer: &Arc<Buf>, duration: f32, active: &impl Fn() -> bool)
     let chunk = rate as usize * 3 * channels;
     let mut samples: Vec<_> = decoder.by_ref().take(chunk).collect();
     let mut at = 0.0;
+    let detector = super::articulation::Articulation::new();
     let mut windows = Vec::new();
     loop {
         if !models::ready() || !active() { return Err("Расширенный автомикс выключен".into()); }
@@ -51,13 +69,19 @@ pub(super) fn read(buffer: &Arc<Buf>, duration: f32, active: &impl Fn() -> bool)
         let mono: Vec<_> = samples.chunks_exact(channels).map(|p| p[ch]).collect();
         let mono = spectral::resample(&mono, 1, rate, 16_000);
         let tags = models::events(&mono)?;
+        let attacks = if at + 50.0 >= duration { detector.measure(&mono) } else { [0.0; 5] };
         let valid = ((mono.len() as f32 / 16_000.0 / 0.48).ceil() as usize).min(5);
         for (i, tags) in tags.into_iter().take(valid).enumerate() {
             let first = (i * 7680).min(mono.len());
             let last = (first + 15360).min(mono.len());
             if last == first { continue; }
             let energy = (mono[first..last].iter().map(|x| x*x).sum::<f32>() / (last-first) as f32).sqrt();
-            windows.push(Window { at: at + i as f32 * 0.48, energy, change: 0.0, tags, section: Section::Unknown });
+            let energy = if at < 8.0 && energy < 0.00001 {
+                energy.max(channel_level(&samples, channels, rate, first, last))
+            } else {
+                energy
+            };
+            windows.push(Window { at: at + i as f32 * 0.48, energy, change: 0.0, attack: attacks[i], tags, section: Section::Unknown });
         }
         if samples.len() < chunk { break; }
         samples.drain(..step);
@@ -223,6 +247,48 @@ fn segment(w: &mut [Window]) {
 }
 
 impl Map {
+    pub(super) fn cycle(&self, downbeat: f32, bar: f32) -> Option<(usize,f32)> {
+        if !(0.9..=5.0).contains(&bar) {return None;}
+        let last = self.windows.last()?.at;
+        let first = ((bar-downbeat)/bar).ceil() as i32;
+        let stop = ((last-bar-downbeat)/bar).floor() as i32;
+        if stop-first<11 {return None;}
+        let novelty = |at:f32| {
+            let w = self.window(at);
+            let before = self.window(at-0.65*bar);
+            let after = self.window(at+0.65*bar);
+            let section = if before.section!=after.section {0.35} else {0.0};
+            let colour = if before.tags.embedding.is_empty() || after.tags.embedding.is_empty(){0.0}
+                else {1.0-similarity(&before.tags.embedding,&after.tags.embedding)};
+            let ongoing = before.tags.voice.min(after.tags.voice);
+            (w.change.min(2.0)+0.4*colour+section-0.32*ongoing).max(0.0)
+        };
+        let bars:Vec<_>=(first..=stop).map(|k|{
+            let t=downbeat+k as f32*bar;
+            let peak=novelty(t).max(0.82*novelty(t-0.42)).max(0.82*novelty(t+0.42));
+            let off=0.5*(self.window(t-0.5*bar).change+self.window(t+0.5*bar).change);
+            (peak-0.48*off).clamp(0.0,1.35)
+        }).collect();
+        let base=bars.iter().sum::<f32>()/bars.len() as f32;
+        let mut best=0.16;
+        let mut cycle=None;
+        for size in [4usize,8,16,32] {
+            for phase in 0..size {
+                let hits:Vec<_>=bars.iter().skip(phase).step_by(size).copied().collect();
+                let n=hits.len();
+                if n<3 || hits.iter().filter(|&&s|s>base+0.12).count()*2<n {continue;}
+                let opposite=bars.iter().skip((phase+size/2)%size).step_by(size).copied().sum::<f32>();
+                let contrast=(hits.iter().sum::<f32>()-hits.iter().copied().fold(0.0,f32::max))/(n-1) as f32;
+                let emphasis=(contrast-0.50*base-0.50*opposite/n as f32)*(n as f32/(n+3) as f32).sqrt();
+                if emphasis>best {
+                    best=emphasis;
+                    cycle=Some((size,downbeat+(first+phase as i32) as f32*bar));
+                }
+            }
+        }
+        cycle
+    }
+
     pub fn phrase_fit(&self, at: f32, beat: f32, meter: usize) -> f32 {
         let span = beat*meter as f32;
         if !(0.6..=5.0).contains(&span) { return 0.0; }
@@ -240,13 +306,71 @@ impl Map {
             }
             if n>=2 { best=best.max(evidence/n as f32); }
         }
-        best.min(edge(at)).clamp(0.0,1.0)
+        let mut structure=0.0_f32;
+        for bars in [1.0,2.0,4.0] {
+            let width=span*bars;
+            if at<width || at+width>last { continue; }
+            let distance=|x:f32,y:f32| {
+                let (l,r)=(self.window(x),self.window(y));
+                let timbre=if l.tags.embedding.is_empty() || r.tags.embedding.is_empty() { 0.0 }
+                    else { 1.0-similarity(&l.tags.embedding,&r.tags.embedding) };
+                timbre+0.35*(l.tags.voice-r.tags.voice).abs()+0.20*(l.tags.drums.sqrt()-r.tags.drums.sqrt()).abs()
+                    +0.2*((l.energy+0.01)/(r.energy+0.01)).ln().abs()
+            };
+            let mut contrast=0.0;
+            for k in 0..4 {
+                let t=width*(k as f32+0.5)/8.0;
+                let a=at-t;
+                let b=at+t;
+                contrast+=distance(a,b)+distance(a-width*0.5,b+width*0.5)
+                    -distance(a,a-width*0.5)-distance(b,b+width*0.5);
+            }
+            structure=structure.max(contrast/8.0);
+        }
+        let unfinished=self.window(at-0.48).tags.voice.min(self.window(at+0.48).tags.voice);
+        (best.min(edge(at))+structure*0.7-0.3*unfinished).clamp(0.0,1.0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_in_the_quieter_channel_survives_silence_detection() {
+        for rate in [16_000, 44_100, 48_000] {
+            for side in [0, 1] {
+                let mut data = vec![0.0; 6 * rate as usize];
+                for frame in data.as_chunks_mut::<2>().0.iter_mut().take(rate as usize * 2) {
+                    frame[1 - side] = 0.2;
+                }
+                for frame in data.as_chunks_mut::<2>().0.iter_mut().take(rate as usize / 2) {
+                    frame[1 - side] = 0.0;
+                    frame[side] = 0.0005;
+                }
+                assert!(channel_level(&data, 2, rate, 0, 7680) > 0.00049);
+                assert_eq!(channel_level(&data, 2, rate, 33_600, 48_000), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn recurring_boundaries_support_long_phrases_but_a_single_drop_does_not() {
+        let bar=1.92;
+        let mut map=Map { windows:(0..900).map(|i|Window {
+            at:i as f32*0.48,energy:0.12, ..Default::default()
+        }).collect() };
+        map.windows[33].change=3.0;
+        assert!(map.cycle(0.0,bar).is_none());
+        for bars in [4,8,16,32] {
+            for (i,w) in map.windows.iter_mut().enumerate() {
+                w.change=if (i+1)%(4*bars)==8 {1.0} else {0.08};
+            }
+            let (n,at)=map.cycle(bar*97.0,bar).unwrap();
+            assert_eq!(n,bars);
+            assert!((at-2.0*bar).abs()<0.01);
+        }
+    }
 
     #[test]
     fn section_candidates_keep_late_entries_and_early_exits_but_avoid_silence() {

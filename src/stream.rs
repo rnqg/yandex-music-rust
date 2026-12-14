@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Сколько ждать следующих байтов, прежде чем считать загрузку оборвавшейся.
@@ -59,7 +59,7 @@ impl Storage {
         Ok(())
     }
 
-    fn read_at(&mut self, position: u64, out: &mut [u8]) -> io::Result<usize> {
+    fn read_at(&self, position: u64, out: &mut [u8]) -> io::Result<usize> {
         let len = (out.len() as u64).min(self.len().saturating_sub(position)) as usize;
         if len == 0 { return Ok(0); }
         match self {
@@ -69,8 +69,10 @@ impl Storage {
                 Ok(len)
             }
             Self::Disk { file, .. } => {
-                file.seek(SeekFrom::Start(position))?;
-                file.read(&mut out[..len])
+                #[cfg(unix)]
+                { std::os::unix::fs::FileExt::read_at(file,&mut out[..len],position) }
+                #[cfg(windows)]
+                { std::os::windows::fs::FileExt::seek_read(file,&mut out[..len],position) }
             }
         }
     }
@@ -102,6 +104,7 @@ impl State {
 pub struct Buf {
     pub replacement: bool,
     state: Mutex<State>,
+    finished: OnceLock<Storage>,
     cv: Condvar,
 }
 
@@ -127,7 +130,11 @@ impl Buf {
                 let res = resp.read(&mut chunk);
                 let mut st = b.state.lock().unwrap();
                 match res.and_then(|n| st.receive(&chunk[..n], limit).map(|()| n)) {
-                    Ok(0) => st.done = true,
+                    Ok(0) => {
+                        st.done=true;
+                        st.len=Some(st.data.len());
+                        b.finished.get_or_init(||std::mem::take(&mut st.data));
+                    }
                     Ok(_) => {}
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Err(e) => {
@@ -148,8 +155,8 @@ impl Buf {
 
     #[cfg(test)]
     pub(crate) fn completed_bytes(bytes: Vec<u8>) -> Arc<Self> {
-        let state = State { len: Some(bytes.len() as u64), done: true, data: Storage::Memory(bytes), ..Default::default() };
-        Arc::new(Self { state: Mutex::new(state), ..Default::default() })
+        let state = State { len: Some(bytes.len() as u64), done: true, ..Default::default() };
+        Arc::new(Self { state: Mutex::new(state), finished: OnceLock::from(Storage::Memory(bytes)), ..Default::default() })
     }
 
     pub fn finish_probe(&self) {
@@ -193,14 +200,24 @@ impl symphonia::core::io::MediaSource for Reader {
     fn is_seekable(&self) -> bool { self.byte_len().is_some() }
 
     fn byte_len(&self) -> Option<u64> {
+        if let Some(data)=self.buf.finished.get() { return Some(data.len()); }
         let state = self.buf.state.lock().unwrap();
+        if let Some(data)=self.buf.finished.get() { return Some(data.len()); }
         if state.done { Some(state.data.len()) } else { state.len }
     }
 }
 
 impl Read for Reader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        let mut st = self.buf.wait_past(self.pos)?;
+        if out.is_empty() { return Ok(0); }
+        let read=|data:&Storage,pos:&mut u64,out:&mut [u8]| {
+            let n=data.read_at(*pos,out)?;
+            *pos+=n as u64;
+            Ok(n)
+        };
+        if let Some(data)=self.buf.finished.get() { return read(data,&mut self.pos,out); }
+        let st = self.buf.wait_past(self.pos)?;
+        if let Some(data)=self.buf.finished.get() { return read(data,&mut self.pos,out); }
         let have = st.data.len();
         if self.pos >= have {
             return match &st.err {
@@ -208,9 +225,7 @@ impl Read for Reader {
                 None => Ok(0),
             };
         }
-        let n = st.data.read_at(self.pos, out)?;
-        self.pos += n as u64;
-        Ok(n)
+        read(&st.data,&mut self.pos,out)
     }
 }
 
@@ -220,13 +235,13 @@ impl Seek for Reader {
             SeekFrom::Start(n) => Some(n),
             SeekFrom::Current(d) => self.pos.checked_add_signed(d),
             SeekFrom::End(d) => {
-                let len = {
-                    let st = self.buf.state.lock().unwrap();
-                    st.len
-                };
+                let len=symphonia::core::io::MediaSource::byte_len(self);
                 let len = match len {
                     Some(n) => n,
-                    None => self.buf.wait_past(u64::MAX)?.data.len(),
+                    None => {
+                        let state=self.buf.wait_past(u64::MAX)?;
+                        self.buf.finished.get().unwrap_or(&state.data).len()
+                    }
                 };
                 len.checked_add_signed(d)
             }
@@ -239,6 +254,27 @@ impl Seek for Reader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completed_audio_readers_do_not_wait_for_download_state() {
+        let buf=Buf::completed_bytes(b"abcdef".to_vec());
+        let mut playback=buf.reader();
+        let mut analysis=buf.reader();
+        let guard=buf.state.lock().unwrap();
+        let (send,recv)=std::sync::mpsc::channel();
+        let worker=std::thread::spawn(move || {
+            let mut x=[0;2];
+            analysis.seek(SeekFrom::End(-2)).unwrap();
+            analysis.read_exact(&mut x).unwrap();
+            assert_eq!(x,*b"ef");
+            playback.read_exact(&mut x).unwrap();
+            send.send(x).unwrap();
+        });
+        let result=recv.recv_timeout(Duration::from_secs(2));
+        drop(guard);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(),*b"ab");
+    }
 
     #[test]
     fn reader_waits_for_data() {

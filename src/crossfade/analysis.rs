@@ -12,6 +12,8 @@ struct Level {
 }
 
 pub(crate) struct Edge {
+    pub(super) form:Option<(std::sync::Arc<super::song_map::Map>,f32)>,
+    pub(super) beats:Option<(std::sync::Arc<super::beats::Beats>,f32)>,
     bins: Vec<Level>,
     hop: f32,
     start: f32,
@@ -27,7 +29,11 @@ struct Pulse {
 }
 
 impl Edge {
-    pub(crate) fn read(mut pcm: impl Iterator<Item = f32>, rate: u32, channels: u16, start: f32) -> Option<Self> {
+    pub(crate) fn read(pcm: impl Iterator<Item = f32>, rate: u32, channels: u16, start: f32) -> Option<Self> {
+        Self::analyze(pcm, rate, channels, start, false)
+    }
+
+    pub(super) fn analyze(mut pcm: impl Iterator<Item = f32>, rate: u32, channels: u16, start: f32, studio: bool) -> Option<Self> {
         if !(8_000..=192_000).contains(&rate) || !(1..=8).contains(&channels) { return None; }
         let frames = (rate + 50) / 100;
         let hop = frames as f32 / rate as f32;
@@ -41,6 +47,7 @@ impl Edge {
         let mut upper = [0.0; 8];
         let stride = (rate / 5000).max(1);
         let mut pair = [0.0; 2];
+        let mut filter = studio.then(|| super::harmony::Tonal::new(stride as usize));
         let mut subframes = 0;
         let mut tonal = Vec::with_capacity(limit * frames as usize / stride as usize);
         let mut bins = Vec::with_capacity(limit);
@@ -48,6 +55,7 @@ impl Edge {
         'audio: for _ in 0..limit {
             let (mut sum, mut bass, mut kick, mut mid, mut high) = (0.0, 0.0, 0.0, 0.0, 0.0);
             for _ in 0..frames {
+                let mut sample = [0.0; 2];
                 for ch in 0..usize::from(channels) {
                     let Some(x) = pcm.next() else { eof = true; break 'audio };
                     low[ch] += alpha * (x - low[ch]);
@@ -56,9 +64,13 @@ impl Edge {
                     upper[ch] += upper_alpha * (x - upper[ch]);
                     mid += (upper[ch] - low[ch]).powi(2);
                     high += (x - upper[ch]).powi(2);
-                    if ch < 2 { pair[ch] += x; }
+                    if ch < 2 { pair[ch] += x; sample[ch] = x; }
                     sum += x * x;
                     bass += low[ch] * low[ch];
+                }
+                if let Some(filter) = filter.as_mut() {
+                    if channels == 1 { sample[1] = sample[0]; }
+                    filter.push(sample);
                 }
                 subframes += 1;
                 if subframes == stride {
@@ -71,8 +83,9 @@ impl Edge {
             bins.push(Level { rms: (sum / count).sqrt(), bass: (bass / count).sqrt(), kick: (kick / count).sqrt(), mid: (mid / count).sqrt(), high: (high / count).sqrt() });
         }
         if bins.len() < 12 { return None; }
-        let harmony = Harmony::read(&tonal, rate as f32 / stride as f32);
-        Some(Self { bins, hop, start, eof, harmony, rhythm: super::rhythm::Rhythm::read(&tonal, rate as f32 / stride as f32) })
+        let filtered = filter.map(super::harmony::Tonal::finish);
+        let harmony = Harmony::analyze(filtered.as_deref().unwrap_or(&tonal), rate as f32 / stride as f32, studio);
+        Some(Self { form:None,beats:None,bins, hop, start, eof, harmony, rhythm: super::rhythm::Rhythm::read(&tonal, rate as f32 / stride as f32) })
     }
 
     fn audible(&self) -> Option<(usize, usize)> {
@@ -222,6 +235,10 @@ impl Edge {
         Some(Pulse { period: slope * self.hop, phase: self.start + (first as f32 + (sy - slope * sx) / sw) * self.hop })
     }
 
+    pub(super) fn intro_hit(&self)->Option<f32>{
+        self.bass_entry(self.bins.len() as f32*self.hop)
+    }
+
     fn bass_entry(&self, end: f32) -> Option<f32> {
         let opening = self.level(0.0, 2.0);
         let mut best = 0.08;
@@ -331,7 +348,98 @@ struct Grid {
     phrase: Option<(usize,f32)>,
 }
 
+impl Grid {
+    fn reliable_bar(self) -> Option<(f32, f32)> {
+        let start = self.downbeat?;
+        let span = self.meter as f32 * self.pulse.period;
+        (self.confidence >= 0.6 && self.drift <= 0.046 && (0.8..=5.0).contains(&span))
+            .then_some((start, span))
+    }
+
+    fn joint_cycle(self, next: Self, speed: f32, cue: f32) -> Option<(f32, f32)> {
+        let (a, bar) = self.reliable_bar()?;
+        let (b, other) = next.reliable_bar()?;
+        let other = other / speed;
+        let multiple = bar.max(other) / bar.min(other);
+        if self.meter != next.meter || (multiple - multiple.round()).abs() > 0.012 || multiple > 2.012 {
+            return None;
+        }
+        let step = if other < 0.75 * bar { bar * 0.5 } else { bar };
+        Some((a - (b - cue) / speed, step))
+    }
+}
+
+fn joint_pivot(
+    left: (&Edge, Grid),
+    right: (&Edge, Grid),
+    end: f32,
+    limit: f32,
+    intro: f32,
+    target: f32,
+) -> Option<(f32, f32)> {
+    let (a, period_a) = left.1.reliable_bar()?;
+    let (b, period_b) = right.1.reliable_bar()?;
+    let early = (end - limit).max(left.0.start);
+    let first = ((intro.max(0.28 * limit) - b) / period_b).ceil() as i32;
+    let last = ((0.70 * limit - b) / period_b).floor() as i32;
+    let mut best = f32::INFINITY;
+    let mut pivot = None;
+    for k in first..=last {
+        let t = b + k as f32 * period_b;
+        let mut hit = a + ((early + t - a) / period_a).ceil() * period_a;
+        while hit - t <= end - 0.75 * limit {
+            let start = hit - t;
+            let len = end - start;
+            if t > 0.70 * len { break; }
+            let strength = |edge: &Edge, at: f32| {
+                let v = edge.level(at - 0.055, at + 0.14);
+                let before = edge.level(at - 0.20, at - 0.055);
+                let onset = (v.kick - before.kick).max(0.0) + 0.45 * (v.high - before.high).max(0.0);
+                (v.bass.min(0.18) + onset).min(0.32)
+            };
+            let weight = strength(left.0, hit).min(strength(right.0, t));
+            if start >= early && weight > 0.014 && t >= 0.30 * len {
+                let cost = ((t - target).abs() + 0.65 * (start - early)) / limit - 0.40 * weight;
+                if cost < best {
+                    best = cost;
+                    pivot = Some((start, t));
+                }
+            }
+            hit += period_a;
+        }
+    }
+    pivot
+}
+
 impl Edge {
+    fn studio_grid(&self,fallback:Option<Pulse>,from:f32,until:f32)->Option<Grid>{
+        let local=self.beats.as_ref().and_then(|(beats,origin)|beats.local(from,until,*origin));
+        if let Some(local)=local{
+            let pulse=Pulse{phase:local.phase,period:local.period};
+            let mut grid=self.grid(pulse,from,until);
+            grid.pulse=pulse;
+            grid.confidence=local.confidence;
+            grid.drift=local.drift;
+            if let Some((meter,t))=local.bar{
+                if meter!=grid.meter || grid.downbeat.is_some_and(|p|{
+                    let d=(p-t)/(local.period*meter as f32);
+                    (d-d.round()).abs()>0.1
+                }){grid.phrase=None;}
+                grid.downbeat=Some(t);
+                grid.meter=meter;
+                if let Some((map,offset))=&self.form {
+                    if grid.drift<0.035 && grid.confidence>0.63 {
+                        if let Some((bars,at))=map.cycle(t+offset,local.period*meter as f32) {
+                            grid.phrase=Some((bars,at-offset));
+                        }
+                    }
+                }
+            }
+            return Some(grid);
+        }
+        fallback.map(|p|self.grid(p,from,until))
+    }
+
     fn grid(&self, seed: Pulse, from: f32, until: f32) -> Grid {
         let start = ((from - seed.phase) / seed.period).ceil() as i32;
         let last = ((until - seed.phase) / seed.period).floor() as i32;
@@ -476,7 +584,11 @@ fn subdivision_grid(peaks: &[(usize, f32)], span: usize) -> Option<(f32, f32)> {
 }
 
 pub(crate) fn plan(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8) -> Option<Plan> {
-    plan_pair(out,incoming,duration,next_duration,seconds,false)
+    plan_pair(out,incoming,duration,next_duration,seconds,Method::Standard)
+}
+
+pub(crate) fn reserve(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8) -> Option<Plan> {
+    plan_pair(out,incoming,duration,next_duration,seconds,Method::Reserve)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -561,11 +673,13 @@ pub(super) fn refine(out: &Edge, incoming: &Edge, plan: &mut Plan) -> f32 {
     }
     if best > 0.32 {
         let cut = plan.lead_in + (length - plan.lead_in) * plan.mix.swap;
-        let shift = 0.01 * offset.max(0) as f32;
+        let wanted = offset as f32 * 0.01;
+        let shift = wanted.max(out.start - plan.start);
         plan.start += shift;
-        plan.cue += 0.01 * (-offset).max(0) as f32 * ratio;
-        plan.lead_in = (plan.lead_in - shift).max(0.0);
-        plan.mix.swap = ((cut - shift - plan.lead_in) / (length - shift - plan.lead_in).max(0.1)).clamp(0.15, 0.85);
+        plan.end += shift.min(0.0);
+        plan.cue += (shift - wanted) * ratio;
+        plan.lead_in = (plan.lead_in - shift.max(0.0)).max(0.0);
+        plan.mix.swap = ((cut - shift - plan.lead_in) / (plan.end - plan.start - plan.lead_in).max(0.1)).clamp(0.15, 0.85);
     }
     let mut clashes = 0;
     for i in 0..4 {
@@ -597,10 +711,18 @@ pub(super) fn refine(out: &Edge, incoming: &Edge, plan: &mut Plan) -> f32 {
 }
 
 pub(super) fn plan_advanced(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8) -> Option<Plan> {
-    plan_pair(out,incoming,duration,next_duration,seconds,true)
+    plan_pair(out,incoming,duration,next_duration,seconds,Method::Studio)
 }
 
-fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8, advanced: bool) -> Option<Plan> {
+pub(super) fn plan_native(out: &Edge, incoming: &Edge, duration:f32, next_duration:f32, seconds:u8) -> Option<Plan> {
+    plan_pair(out,incoming,duration,next_duration,seconds,Method::Native)
+}
+
+enum Method { Standard, Reserve, Studio, Native }
+
+fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, seconds: u8, method: Method) -> Option<Plan> {
+    let advanced = matches!(method,Method::Studio|Method::Native);
+    let native = matches!(method,Method::Native);
     let (out_first, out_last) = out.audible()?;
     let (in_first, in_last) = incoming.audible()?;
     if !out.eof { return None; }
@@ -622,9 +744,9 @@ fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, sec
     let drop = incoming.bass_entry(in_last as f32 * incoming.hop);
     let next = incoming.entry_pulse(in_first, in_last, drop.unwrap_or(intro));
     let local_span = (limit + 4.0).clamp(10.0, EDGE_SECONDS);
-    let ga = outgoing.filter(|_| advanced).map(|p| out.grid(p, (end-local_span).max(out.start), end));
+    let ga = if advanced{out.studio_grid(outgoing,(end-local_span).max(out.start),end)}else{None};
     let entry = drop.unwrap_or(intro);
-    let gb = next.filter(|_| advanced).map(|p| incoming.grid(p, entry, (entry+local_span).min(in_last as f32 * incoming.hop)));
+    let gb = if advanced{incoming.studio_grid(next,entry,(entry+local_span).min(in_last as f32 * incoming.hop))}else{None};
     let outgoing = ga.map(|g| g.pulse).or(outgoing);
     let next = gb.map(|g| g.pulse).or(next);
     let unstable = ga.zip(gb).is_some_and(|(x,y)| {
@@ -635,19 +757,28 @@ fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, sec
         let r = b.period / a.period;
         if r > 1.5 { r * 0.5 } else if r < 0.7 { r * 2.0 } else { r }
     });
-    let range = if advanced { 0.70..=1.50 } else { 0.86..=1.15 };
+    let range = if native { 0.998..=1.002 } else if advanced { 0.70..=1.50 } else { 0.86..=1.15 };
     let tempo_mismatch = unstable || ratio.is_some_and(|r| !range.contains(&r));
     if tempo_mismatch && !advanced {
         length = length.min((limit * 0.45).clamp(0.75, 2.0));
     }
+    let joint = ga.zip(gb).zip(ratio).filter(|_| !tempo_mismatch)
+        .and_then(|((a, b), speed)| a.joint_cycle(b, speed, 0.0));
     let mut cue = 0.0;
-    if let Some(hit) = drop.filter(|&at| at > length * 0.70 && length >= 1.0 && (outgoing.is_some() || next.is_some())) {
-        let max_cue = (next_duration * 0.12).min(15.0);
-        let desired = (hit - length * 0.57).clamp(0.0, max_cue);
-        cue = if let Some(pulse) = next {
-            let beat = pulse.phase + ((desired - pulse.phase) / pulse.period).round() * pulse.period;
-            beat.clamp(0.0, (hit - 0.55).min(max_cue).max(0.0))
-        } else { desired };
+    if let Some(hit) = drop.filter(|&at| matches!(method,Method::Standard) && at > length * 0.70 && length >= 1.0 && (outgoing.is_some() || next.is_some())) {
+        let max_cue = (next_duration * 0.12).min(6.0);
+        let desired = hit - length * 0.57;
+        if desired <= max_cue {
+            let at = if let Some(pulse) = next {
+                let beat = pulse.phase + ((desired - pulse.phase) / pulse.period).round() * pulse.period;
+                beat.clamp(0.0, (hit - 0.55).min(max_cue).max(0.0))
+            } else { desired };
+            let quiet = (0..(at * 5.0).ceil() as usize).all(|i| {
+                let start = i as f32 * 0.2;
+                incoming.level(start, (start + 0.2).min(at)).rms < 0.032
+            });
+            if quiet { cue = at; }
+        }
     }
     let intro = (intro - cue).max(0.0);
     if let (Some(a), Some(b), Some(ratio)) = (outgoing, next, ratio) {
@@ -665,6 +796,8 @@ fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, sec
                         if first < end-length*0.78 { alignment=Some((shift,size)); }
                     }
                 }
+            } else if let Some(cycle) = joint {
+                alignment = Some(cycle);
             } else if (a.period - b.period).abs() < a.period * 0.16 {
                 if let (Some(left), Some(right)) = (out.bar(a), incoming.bar(b)) {
                     alignment = Some((left - (right - cue) / speed, 4.0 * a.period));
@@ -717,9 +850,50 @@ fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, sec
         if elapsed > 0.15 && elapsed < length * 0.86 {
             let anchor = pulse.phase + ((end - length + elapsed - pulse.phase) / pulse.period).ceil() * pulse.period;
             let proposed = anchor - elapsed;
-            if end - proposed >= elapsed + 0.16 {
+            if let Some((origin, period)) = joint {
+                let units = (start - origin) / period;
+                let tick = ((start + elapsed - pulse.phase) / pulse.period).round();
+                let snap = pulse.phase + tick * pulse.period - start;
+                if (units - units.round()).abs() < 0.04 && (snap - elapsed).abs() <= 0.12
+                    && snap > 0.26 * (end - start) && snap < 0.74 * (end - start)
+                {
+                    cut_beat = Some(snap);
+                }
+            } else if end - proposed >= elapsed + 0.16 {
                 start = proposed;
                 cut_beat = Some(elapsed);
+            }
+        }
+    }
+    if advanced && tempo_mismatch && !unstable {
+        if let (Some(a),Some(b)) = (outgoing,next) {
+            let earliest = end-limit;
+            let target = drop.filter(|&t| (0.32*limit..0.68*limit).contains(&t)).unwrap_or(0.47*limit);
+            let mut best = f32::INFINITY;
+            let first = ((intro.max(0.29*limit)-b.phase)/b.period).ceil() as i32;
+            let last = ((0.71*limit-b.phase)/b.period).floor() as i32;
+            for k in first..=last {
+                let t = b.phase + k as f32*b.period;
+                let hit = a.phase + ((earliest+t-a.phase)/a.period).ceil()*a.period;
+                let proposed = hit-t;
+                let len = end-proposed;
+                if proposed < out.start || len < 0.75*limit || t < 0.30*len || t>0.70*len {continue;}
+                let exit = out.level(hit-0.09,hit+0.12).bass;
+                let entrance = incoming.level(t-0.09,t+0.12).bass;
+                if exit.min(entrance) < 0.012 { continue; }
+                let loss = (t-target).abs()/limit + (proposed-earliest)/limit
+                    - 0.2*exit.min(entrance).min(0.32);
+                if loss < best {
+                    start = proposed;
+                    cut_beat = Some(t);
+                    best = loss;
+                }
+            }
+            if let Some((at, offset)) = ga.zip(gb).and_then(|(x, y)| {
+                joint_pivot((out, x), (incoming, y), end, limit, intro, target)
+            }) {
+                start = at;
+                cut_beat = Some(offset);
             }
         }
     }
@@ -772,9 +946,9 @@ fn plan_pair(out: &Edge, incoming: &Edge, duration: f32, next_duration: f32, sec
             if release < 1.2 { return None; }
             release
         } else { (period*4.0).clamp(1.2,3.0) };
-        Some(Tempo { ratio, end_ratio: 1.0, hold: length, release })
+        Some(Tempo { drift: Default::default(), ramp_offset: None, ratio, end_ratio: 1.0, hold: length, release })
     } else { None };
-    Some(Plan { start, end, lead_in, cue, beat: outgoing.map(|p| p.period), incoming_beat: next.map(|p| p.period), meter: ga.map_or(4, |g| g.meter), tempo_mismatch, key_clash: clash == Some(true), tempo, outgoing_tempo: None,
+    Some(Plan { start, end, lead_in, cue, beat: outgoing.map(|p| p.period), incoming_beat: next.map(|p| p.period), meter: ga.map_or(4, |g| g.meter), tempo_mismatch, key_clash: clash == Some(true), tempo, outgoing_tempo: None, vocal_entry: None,
         mix: Mix { bass, dense: loud(left) && loud(right), bands: outgoing.is_some() && next.is_some() || mids && (clash == Some(true) || bass || left.high.min(right.high) > 0.018),
             tight_mid: echo_ms > 0 || mids && clash.unwrap_or(left.mid > left.rms * 0.68 && right.mid > right.rms * 0.68),
             hats: left.high.max(right.high) > 0.012, swap, width, echo_ms, trim: [0; 8] } })
@@ -813,6 +987,64 @@ pub(super) fn continuity(out: &Edge, incoming: &Edge, plan: &Plan) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "MUSIC_BEATS contains mono 22050 Hz signed PCM with paired .beats references"]
+    fn labelled_grid(){
+        let folder=std::env::var_os("MUSIC_BEATS").unwrap();
+        let learned=std::env::var_os("MUSIC_TRACKER").is_some();
+        if learned{
+            use super::super::models;
+            models::set_enabled(true);
+            let start=std::time::Instant::now();
+            while !models::ready() && start.elapsed().as_secs()<240{std::thread::sleep(std::time::Duration::from_millis(100));}
+            assert!(models::ready(),"{}",models::status());
+        }
+        let mut files=std::fs::read_dir(folder).unwrap().map(|p|p.unwrap().path())
+            .filter(|p|p.extension().is_some_and(|x|x=="pcm")).collect::<Vec<_>>();
+        files.sort();
+        assert!(!files.is_empty());
+        for path in files{
+            let bytes=std::fs::read(&path).unwrap();
+            let audio=bytes.as_chunks::<2>().0.iter().map(|x|i16::from_le_bytes(*x) as f32/32768.0);
+            let mut edge=Edge::read(audio.clone(),22050,1,0.0).unwrap();
+            if learned{
+                let b=super::super::beats::Beats::analyse(&audio.collect::<Vec<_>>()).unwrap();
+                edge.beats=Some((std::sync::Arc::new(b),0.0));
+            }
+            let id=path.file_stem().unwrap().to_string_lossy();
+            let grid=edge.audible().and_then(|(start,end)|{
+                edge.studio_grid(edge.pulse(start,end),start as f32*edge.hop,end as f32*edge.hop)
+            });
+            let expected=std::fs::read_to_string(path.with_extension("beats")).unwrap();
+            let reference=expected.lines().filter_map(|line|{
+                let mut fields=line.split_whitespace();
+                Some((fields.next()?.parse::<f32>().ok()?,fields.next()?.parse::<usize>().ok()?))
+            }).collect::<Vec<_>>();
+            assert!(reference.len()>3);
+            let start=reference[0].0;
+            let stop=reference.last().unwrap().0;
+            let bpm=60.0*(reference.len()-1) as f32/(stop-start);
+            let meter=reference.iter().map(|p|p.1).max().unwrap();
+            let Some(grid)=grid else{println!("GRID {id} {bpm} {meter} 0 0 0 0 0");continue;};
+            let quality=|phase:f32,period:f32,downbeat:bool|{
+                let first=((start-0.07-phase)/period).ceil();
+                let last=((stop+0.07-phase)/period).floor();
+                let mut n=0;
+                let mut hits=0;
+                for &(t,position) in &reference{
+                    if downbeat && position!=1{continue;}
+                    n+=1;
+                    let delta=(t-phase)/period;
+                    if (delta-delta.round()).abs()*period<=0.07{hits+=1;}
+                }
+                (2.0*hits as f32/(n as f32+(last-first+1.0).max(0.0))).min(1.0)
+            };
+            let beat=quality(grid.pulse.phase,grid.pulse.period,false);
+            let bar=grid.downbeat.map_or(0.0,|t|quality(t,grid.pulse.period*grid.meter as f32,true));
+            println!("GRID {id} {bpm} {meter} {} {} {beat} {bar} {}",60.0/grid.pulse.period,grid.meter,grid.confidence);
+        }
+    }
 
     fn recording(rate: u32, seconds: f32, f: impl Fn(f32) -> f32) -> Edge {
         let samples = (0..(rate as f32 * seconds) as usize).flat_map(|i| {
@@ -878,6 +1110,18 @@ mod tests {
     }
 
     #[test]
+    fn standard_keeps_audible_lead_before_a_late_bass_entry() {
+        let out=drums(44100,120.0,0.12);
+        for at in [8.0,19.0] {
+            let incoming=recording(44100,32.0,|t| {
+                let lead=0.2*(t*std::f32::consts::TAU*330.0).sin();
+                if t<at { lead } else { lead+0.55*(t*std::f32::consts::TAU*64.0).sin() }
+            });
+            assert_eq!(plan(&out,&incoming,14.0,120.0,6).unwrap().cue,0.0);
+        }
+    }
+
+    #[test]
     fn the_first_sustained_bass_entry_lands_on_an_outgoing_beat() {
         let out = drums(44_100, 120.0, 0.12);
         let incoming = recording(44_100, 32.0, |t| {
@@ -891,6 +1135,9 @@ mod tests {
         let at = mix.start + (9.0 - cue);
         let beats = (at - 0.12) * 2.0;
         assert!(cue > 1.0 && cue < 9.0);
+        let backup=reserve(&out,&incoming,14.0,120.0,6).unwrap();
+        assert_eq!(backup.cue,0.0);
+        assert!(backup.end-backup.start>4.0);
         assert!((beats - beats.round()).abs() < 0.10, "cue {cue} at {at}");
         assert!((mix.start + (mix.end - mix.start) * mix.mix.swap - at).abs() < 0.10);
     }
@@ -935,6 +1182,64 @@ mod tests {
         assert!(mix.mix.bands && mix.mix.bass);
     }
 
+    fn labelled_drums(period: f32, phase: f32, first_bar: usize, entry: f32) -> Edge {
+        let mut edge = recording(16000, 24.0, |t| {
+            if t < phase { return 0.0; }
+            let pos = (t - phase) % period;
+            let gain = if t < entry { 0.06 } else { 0.92 };
+            gain * (-pos * 9.0).exp() * (pos * 61.0 * std::f32::consts::TAU).sin()
+        });
+        let marks = (0..100)
+            .map(|i| (phase + period * i as f32, i % 4 == first_bar))
+            .take_while(|&(t, _)| t < 24.0)
+            .collect();
+        edge.beats = Some((std::sync::Arc::new(super::super::beats::Beats { marks }), 0.0));
+        edge
+    }
+
+    #[test]
+    fn bass_pickup_does_not_replace_joint_downbeats() {
+        for slot in 0..4 {
+            let a = labelled_drums(0.5, 0.19, 0, 0.0);
+            let b = labelled_drums(0.5, 0.04, slot, 4.52);
+            assert!(b.intro_hit().is_some());
+            let mut p = plan_advanced(&a, &b, 24.0, 90.0, 11).unwrap();
+            refine(&a, &b, &mut p);
+            assert_eq!(p.cue, 0.0);
+            let delta = p.start + 0.04 + slot as f32 * 0.5 - 0.19;
+            assert!((delta - 2.0 * (delta / 2.0).round()).abs() < 0.04, "{slot} {delta}");
+        }
+    }
+
+    #[test]
+    fn double_time_grids_share_bar_starts_without_forcing_a_speed_change() {
+        for (pa, pb) in [(0.32, 0.64), (0.64, 0.32)] {
+            for slot in 0..4 {
+                let a = labelled_drums(pa, 0.12, 1, 0.0);
+                let b = labelled_drums(pb, 0.03, slot, 0.0);
+                let p = plan_advanced(&a, &b, 24.0, 90.0, 12).unwrap();
+                assert!(p.tempo.is_none() && !p.tempo_mismatch);
+                let delta = p.start + 0.03 + slot as f32 * pb - 0.12 - pa;
+                let bar = 4.0 * pa.min(pb);
+                assert!((delta - bar * (delta / bar).round()).abs() < 0.03, "{pa} {slot} {delta}");
+            }
+        }
+    }
+
+    #[test]
+    fn native_pivot_pairs_two_downbeats_when_the_tempos_cannot_lock() {
+        let a = labelled_drums(0.48, 0.13, 1, 0.0);
+        let b = labelled_drums(0.63, 0.21, 0, 0.0);
+        let p = plan_native(&a, &b, 24.0, 90.0, 12).unwrap();
+        assert!(p.tempo_mismatch && p.tempo.is_none());
+        let cut = p.lead_in + (p.end - p.start - p.lead_in) * p.mix.swap;
+        assert!(cut > 3.0 && cut < 8.5);
+        for (time, bar, start) in [(p.start + cut, 1.92, 0.61), (cut, 2.52, 0.21)] {
+            let offset = time - start;
+            assert!((offset - bar * (offset / bar).round()).abs() < 0.03, "{time} {bar}");
+        }
+    }
+
     #[test]
     fn advanced_mode_keeps_different_tempos_aligned_through_the_whole_mix() {
         for (left,right) in [(102.0,125.0),(125.0,102.0),(90.0,125.0),(125.0,90.0),(80.0,110.0),(160.0,110.0)] {
@@ -954,6 +1259,20 @@ mod tests {
                 assert!((phase-phase.round()).abs()<0.09,"{left}/{right}: beat {beat} phase {phase}");
             }
         }
+    }
+
+    #[test]
+    fn studio_replans_at_native_speed_when_a_voice_cannot_be_stretched() {
+        let out = drums(44_100,102.0,0.17);
+        let incoming = drums(48_000,125.0,0.08);
+        let native = plan_native(&out,&incoming,14.0,120.0,9).unwrap();
+        assert!(native.tempo_mismatch && native.tempo.is_none());
+        assert!(native.end - native.start > 6.0 && native.mix.echo_ms > 0);
+        let at = native.lead_in + (native.end-native.start-native.lead_in)*native.mix.swap;
+        let phase = (at - 0.08)*125.0/60.0;
+        assert!((phase - phase.round()).abs()<0.1, "incoming {phase}, {at}");
+        let other = (native.start+at-0.17)*102.0/60.0;
+        assert!((other-other.round()).abs()<0.1, "outgoing {other}, {at}");
     }
 
     #[test]
@@ -1002,12 +1321,27 @@ mod tests {
     }
 
     #[test]
+    fn aligns_early_pickup_without_deleting_the_attack(){
+        let a=drums(44100,120.0,0.14);
+        let b=drums(48000,120.0,0.17);
+        let mut p=Plan::basic(10,24.0,24.0);
+        p.start=2.0;
+        p.end=12.0;
+        p.beat=Some(0.5);
+        p.incoming_beat=Some(0.5);
+        refine(&a,&b,&mut p);
+        assert_eq!(p.cue,0.0);
+        assert!((p.start-1.97).abs()<0.011);
+        assert!((p.end-p.start-10.0).abs()<0.001);
+    }
+
+    #[test]
     fn a_grid_without_attacks_does_not_force_time_stretching() {
         let a = recording(44_100,12.0, |_| 0.1);
         let mut plan = Plan::basic(8,16.0,16.0);
         plan.beat = Some(0.5);
         plan.incoming_beat = Some(0.4);
-        plan.tempo = Some(Tempo { ratio: 0.8, end_ratio: 1.0, hold: 0.0, release: 8.0 });
+        plan.tempo = Some(Tempo { drift: Default::default(), ramp_offset: None, ratio: 0.8, end_ratio: 1.0, hold: 0.0, release: 8.0 });
         refine(&a,&a,&mut plan);
         assert!(plan.tempo.is_none() && plan.tempo_mismatch);
     }

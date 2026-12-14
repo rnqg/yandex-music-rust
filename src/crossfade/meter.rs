@@ -31,10 +31,14 @@ pub(super) struct Loudness {
 }
 
 pub(super) fn measure(samples: &[f32], rate: u32, channels: usize) -> Option<Loudness> {
+    let powers = weighted(samples, rate, channels, rate as usize / 10);
+    loudness(&powers)
+}
+
+pub(super) fn weighted(samples: &[f32], rate: u32, channels: usize, hop: usize) -> Vec<f32> {
     let mut shelf = [Stage::new(rate,1681.97445,0.707175237,true);2];
     let mut cut = [Stage::new(rate,38.13547,0.500327037,false);2];
-    let hop = rate as usize / 10;
-    let powers: Vec<_> = samples.chunks_exact(hop*channels).map(|part| {
+    samples.chunks_exact(hop*channels).map(|part| {
         let mut sum = 0.0;
         for (i,&sample) in part.iter().enumerate() {
             let ch = i % channels;
@@ -42,7 +46,10 @@ pub(super) fn measure(samples: &[f32], rate: u32, channels: usize) -> Option<Lou
             sum += y*y;
         }
         (sum / hop as f64) as f32
-    }).collect();
+    }).collect()
+}
+
+fn loudness(powers: &[f32]) -> Option<Loudness> {
     let db = |p: f32| -0.691 + 10.0*p.max(1.0e-12).log10();
     let energy: Vec<_> = powers.windows(4).map(|s| s.iter().sum::<f32>() * 0.25).collect();
     let blocks = energy.iter().map(|&x| db(x)).collect();
@@ -110,6 +117,6 @@ mod tests {
         let peak = |p: &[f32]| peaks(p,2,960).into_iter().fold(0.0_f32,f32::max);
         assert!(peak(&pcm)>1.16);
         super::super::advanced::limit(&mut pcm,48000,2);
-        assert!(peak(&pcm)<1.0);
+        assert!(peak(&pcm)<=super::super::advanced::PEAK_CEILING+1e-5);
     }
 }
