@@ -56,6 +56,7 @@ pub struct Config {
     pub hidden_blocks: Vec<HiddenBlock>,
     /// Раз в полчаса спрашивать GitHub о новой версии.
     pub check_updates: bool,
+    star_prompt: StarPrompt,
     /// «Треки 18+» в меню профиля.
     pub allow_explicit: bool,
     pub playback_rules: crate::playback_rules::PlaybackRules,
@@ -109,6 +110,7 @@ impl Default for Config {
             download_flac: false,
             hidden_blocks: Vec::new(),
             check_updates: true,
+            star_prompt: StarPrompt::default(),
             allow_explicit: true,
             playback_rules: Default::default(),
             window_pos: None,
@@ -160,7 +162,31 @@ pub fn cache_dir() -> PathBuf {
     return crate::sys::cache_base().join("yamusic-rs");
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Default)]
+enum StarPrompt {
+    #[default]
+    New,
+    Waiting(u64),
+    Shown,
+}
+
 impl Config {
+    pub fn start_star_prompt(&mut self, now: u64) -> bool {
+        if now == 0 || !matches!(self.star_prompt, StarPrompt::New) {
+            return false;
+        }
+        self.star_prompt = StarPrompt::Waiting(now.saturating_add(7 * 24 * 60 * 60));
+        true
+    }
+
+    pub fn star_prompt_due(&self, now: u64) -> bool {
+        matches!(self.star_prompt, StarPrompt::Waiting(after) if now >= after)
+    }
+
+    pub fn mark_star_prompt_shown(&mut self) {
+        self.star_prompt = StarPrompt::Shown;
+    }
+
     #[cfg(test)]
     pub(crate) fn test_session(token: Option<&str>, refresh: &str, expires: Option<u64>) -> Self {
         Self {
@@ -359,6 +385,24 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::Config;
+
+    #[test]
+    fn star_prompt_runs_once_after_a_week_across_restarts() {
+        let reload = |cfg: &Config| serde_json::from_str::<Config>(&serde_json::to_string(cfg).unwrap()).unwrap();
+        let mut cfg: Config = serde_json::from_str(r#"{"crossfade":false}"#).unwrap();
+        assert!(!cfg.start_star_prompt(0));
+        assert!(cfg.start_star_prompt(1000));
+        let mut cfg = reload(&cfg);
+        assert!(!cfg.start_star_prompt(2000));
+        assert!(!cfg.star_prompt_due(500));
+        assert!(!cfg.star_prompt_due(605799));
+        assert!(cfg.star_prompt_due(605800));
+        cfg.mark_star_prompt_shown();
+        let mut cfg = reload(&cfg);
+        assert!(!cfg.start_star_prompt(700000));
+        assert!(!cfg.star_prompt_due(3000000));
+        assert!(!cfg.crossfade);
+    }
 
     #[test]
     fn automix_defaults_and_saved_preferences_survive_loading() {

@@ -84,6 +84,10 @@ export component AppWindow inherits Window {
     background: Theme.background-color-primary-enabled-basic;
 
     property <bool> new-vibe: App.page == Page.wave;
+    out property <bool> can-show-star-prompt: App.project-repository != "" && App.update-version == "" && App.toast == ""
+        && !App.logged-out && !App.mini && !App.fullscreen && !App.quick-open && !App.cover-open
+        && !App.menu-open && !App.account-open && !App.eq-open && !App.about-open
+        && !App.wave-rooms-open && !App.wave-fact-open && !App.concert-picker-open;
     property <bool> wave-fact-available: (App.macos || App.windows) && new-vibe && !App.logged-out && !App.mini && !App.fullscreen;
     changed wave-fact-available => { if !wave-fact-available && App.wave-fact-open { App.close-wave-fact(); } }
     changed width => { App.window-resized(); }
@@ -281,6 +285,51 @@ export component AppWindow inherits Window {
     if !App.macos && !App.maximized: ResizeEdge { dir: 7; x: 0; y: 0; width: 8px; height: 8px; }
     if !App.macos && !App.maximized: ResizeEdge { dir: 5; x: 0; y: parent.height - 8px; width: 8px; height: 8px; }
     if !App.macos && !App.maximized: ResizeEdge { dir: 3; x: parent.width - 8px; y: parent.height - 8px; width: 8px; height: 8px; }
+
+    if App.star-prompt && root.can-show-star-prompt: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: 52px;
+        width: 608px;
+        height: 72px;
+        border-radius: Theme.radius-size-l;
+        background: Theme.background-color-primary-enabled-popover;
+        border-width: 1px;
+        border-color: Theme.controls-color-secondary-outline-selected;
+        drop-shadow-blur: 20px;
+        drop-shadow-color: #0000003d;
+        TouchArea { }
+        Text {
+            x: 20px;
+            y: 14px;
+            text: App.lang == "en" ? "Enjoying the player?" : "Нравится плеер?";
+            color: Theme.controls-color-primary-on-outline-enabled;
+            font-size: 16px;
+            font-weight: 700;
+        }
+        Text {
+            x: 20px;
+            y: 38px;
+            text: App.lang == "en" ? "Support the project on GitHub ❤️" : "Поддержи проект звёздочкой на GitHub ❤️";
+            color: Theme.controls-color-secondary-on-outline-enabled;
+            font-size: 13px;
+        }
+        PillButton {
+            x: parent.width - 286px;
+            width: 166px;
+            primary: true;
+            text: App.lang == "en" ? "Star on GitHub" : "Поставить звезду";
+            clicked => {
+                App.star-prompt = false;
+                App.setting("project-repository");
+            }
+        }
+        PillButton {
+            x: parent.width - 112px;
+            width: 100px;
+            text: App.lang == "en" ? "Not now" : "Не сейчас";
+            clicked => { App.star-prompt = false; }
+        }
+    }
 
     // Уведомление, как BaseNotification: полупрозрачная плашка, обложка 40 и текст.
     if App.toast != "": Rectangle {

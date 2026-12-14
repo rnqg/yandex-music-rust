@@ -304,6 +304,23 @@ impl Ctx {
         app.set_playing(s.playing);
         app.set_loading(s.loading);
         let visible = self.window_visible(&ui);
+        if visible && started && s.playing && !s.loading && s.status == Status::Ready
+            && self.st.borrow().cfg.star_prompt_due(crate::config::now_secs())
+            && ui.get_can_show_star_prompt()
+            && ui.window().with_winit_window(|window| window.has_focus()).unwrap_or(false)
+        {
+            let mut st = self.st.borrow_mut();
+            st.cfg.mark_star_prompt_shown();
+            st.cfg.save();
+            drop(st);
+            app.set_star_prompt(true);
+            let weak = ui.as_weak();
+            slint::Timer::single_shot(Duration::from_secs(30), move || {
+                if let Some(ui) = weak.upgrade() {
+                    ui.global::<App>().set_star_prompt(false);
+                }
+            });
+        }
         #[cfg(any(windows, target_os = "macos"))]
         {
             app.set_smooth_progress(
@@ -1961,7 +1978,7 @@ fn set_icons(ui: &AppWindow, sprite: &Sprite) {
     icons.set_upload(get("upload_xxs"));
 }
 
-pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> {
+pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformError> {
     let saved_login = cfg.has_saved_login().then(|| cfg.clone());
     crate::api::set_lang(&cfg.lang);
     crate::i18n::set_lang(&cfg.lang);
@@ -1975,6 +1992,9 @@ pub fn run(start_hidden: bool, cfg: Config) -> Result<(), slint::PlatformError> 
         log("шрифты и иконки недоступны — нет ни оригинала, ни сети");
     }
     let ui = AppWindow::new()?;
+    if cfg.start_star_prompt(crate::config::now_secs()) {
+        cfg.save();
+    }
     ui.global::<Theme>().set_macos(cfg!(target_os = "macos"));
     ui.global::<Theme>().set_dark(true);
     let lite = cfg.mode == "lite";

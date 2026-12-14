@@ -44,6 +44,48 @@ fn wave_cards_receive_mouse_clicks_on_each_desktop_platform() {
 }
 
 #[test]
+fn star_prompt_buttons_dismiss_and_only_the_primary_opens_github() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_motion(false);
+    app.set_project_repository(crate::update::REPOSITORY.into());
+    app.set_logged_out(true);
+    assert!(!ui.get_can_show_star_prompt());
+    app.set_logged_out(false);
+    app.set_mini(true);
+    assert!(!ui.get_can_show_star_prompt());
+    app.set_mini(false);
+    app.set_update_version("2.0".into());
+    assert!(!ui.get_can_show_star_prompt());
+    app.set_update_version(SharedString::new());
+    app.set_fullscreen(true);
+    assert!(!ui.get_can_show_star_prompt());
+    app.set_fullscreen(false);
+    assert!(ui.get_can_show_star_prompt());
+    let clicks = Rc::new(Cell::new(0));
+    let count = clicks.clone();
+    app.on_setting(move |id| {
+        assert_eq!(id.as_str(), "project-repository");
+        count.set(count.get() + 1);
+    });
+    ui.window().set_size(slint::LogicalSize::new(960.0, 640.0));
+    ui.show().unwrap();
+    for (x, expected) in [(720.0, 0), (580.0, 1)] {
+        app.set_star_prompt(true);
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        slint::platform::update_timers_and_animations();
+        let position = slint::LogicalPosition::new(x, 88.0);
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        assert!(!app.get_star_prompt());
+        assert_eq!(clicks.get(), expected);
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
 fn familiar_card_and_heading_open_the_artist_collection() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().unwrap();
