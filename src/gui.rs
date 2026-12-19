@@ -601,10 +601,21 @@ impl Ctx {
                 c.sync_entity_likes();
             }));
         });
+        // Таймаут колеса не должен задерживать профиль и закреплённые плейлисты.
+        let wave = net.clone();
+        crate::net::background(move || {
+            let wheel = wave.api.wheel();
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
+                if !c.current_session(&wave) { return; }
+                match wheel {
+                    Ok(w) => c.set_wheel(w),
+                    Err(e) => log(format!("wheel: {e}")),
+                }
+            }));
+        });
         crate::net::background(move || {
             let about = api.about();
             let pins = api.pins();
-            let wheel = api.wheel();
             let settings = api.account_settings().ok();
             let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled")).and_then(|v| v.as_bool());
             let collection_hue = settings.as_ref().and_then(|v| v.get("userCollectionHue")).and_then(|v| v.as_f64());
@@ -642,10 +653,6 @@ impl Ctx {
                             .map(|hue| from_hsl((hue + 280.0).rem_euclid(360.0) as f32, 80.0, 46.0))
                             .unwrap_or_default();
                         app.set_collection_color(color);
-                    }
-                    match wheel {
-                        Ok(w) => c.set_wheel(w),
-                        Err(e) => log(format!("wheel: {e}")),
                     }
                 })
             });

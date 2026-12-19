@@ -903,6 +903,31 @@ fn editorial_wave_words(card: &Value) -> Option<WaveWords> {
 
 #[cfg(test)]
 #[test]
+fn wave_wheel_retries_only_one_server_deadline() {
+    use reqwest::StatusCode;
+    let deadline = (StatusCode::from_u16(498).unwrap(), json!({"error": "Deadline exceeded"}).to_string());
+    let items = json!({"items": [{"type": "SETTING"}]});
+    let ok = (StatusCode::OK, json!({"result": items}).to_string());
+    let mut replies = [deadline.clone(), ok].into_iter();
+    assert_eq!(Api::request_wheel(|| Ok(replies.next().unwrap())).unwrap(), items);
+
+    for (first, expected) in [
+        (deadline.clone(), 2),
+        ((deadline.0, "{}".into()), 1),
+        ((StatusCode::FORBIDDEN, deadline.1.clone()), 1),
+    ] {
+        let mut calls = 0;
+        assert!(Api::request_wheel(|| {
+            calls += 1;
+            assert!(calls <= expected);
+            Ok(first.clone())
+        }).is_err());
+        assert_eq!(calls, expected);
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn wheel_keeps_all_reshuffle_seeds_and_card_actions() {
     let wave = parse_wheel_item(&json!({
         "type": "WAVE",
@@ -1515,10 +1540,14 @@ impl Api {
 
     fn send_raw(&self, rb: RequestBuilder) -> Res<Value> {
         let (status, text) = self.send_text(rb)?;
+        Self::parse_raw(status, &text)
+    }
+
+    fn parse_raw(status: reqwest::StatusCode, text: &str) -> Res<Value> {
         if !status.is_success() {
-            return Err(format!("HTTP {status}: {}", short(&text)));
+            return Err(format!("HTTP {status}: {}", short(text)));
         }
-        let mut v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let mut v: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         Ok(v.get_mut("result").map(Value::take).unwrap_or(v))
     }
 
@@ -1721,8 +1750,22 @@ impl Api {
         Ok(v.as_array().map(|a| a.iter().filter_map(|x| s(x.get("id"))).collect()).unwrap_or_default())
     }
 
+    fn request_wheel(mut send: impl FnMut() -> Res<(reqwest::StatusCode, String)>) -> Res<Value> {
+        let (status, text) = send()?;
+        // /wheel/new возвращает 498 при истечении времени ожидания на сервере.
+        if status.as_u16() == 498 && serde_json::from_str::<Value>(&text)
+            .is_ok_and(|v| v["error"] == "Deadline exceeded")
+        {
+            let (status, text) = send()?;
+            return Self::parse_raw(status, &text);
+        }
+        Self::parse_raw(status, &text)
+    }
+
     pub fn wheel(&self) -> Res<Vec<WheelItem>> {
-        let v = self.post_raw("/wheel/new", &json!({}))?;
+        let v = Self::request_wheel(|| {
+            self.send_text(self.desktop_req(Method::POST, "/wheel/new").json(&json!({})))
+        })?;
         Ok(v.get("items").and_then(Value::as_array).into_iter().flatten().filter_map(parse_wheel_item).collect())
     }
 

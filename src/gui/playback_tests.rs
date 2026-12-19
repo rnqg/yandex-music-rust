@@ -2,6 +2,35 @@ use super::*;
 use slint::platform::{PointerEventButton, WindowEvent};
 
 #[test]
+fn wave_player_recenters_when_cards_are_missing() {
+    i_slint_backend_testing::init_no_event_loop();
+    let ui = AppWindow::new().unwrap();
+    let app = ui.global::<App>();
+    app.set_motion(false);
+    app.set_windows(true);
+    app.set_page(Page::Wave);
+    app.set_has_track(true);
+    let clicks = Rc::new(Cell::new(0));
+    let count = clicks.clone();
+    app.on_play_pause(move || count.set(count.get() + 1));
+    ui.window().set_size(slint::LogicalSize::new(1920.0, 800.0));
+    ui.show().unwrap();
+    // Область страницы от 228 до 1908 px. С карточками центр плеера смещён вправо.
+    for (n, x) in [(0, 1068.0), (13, 1392.0), (0, 1068.0)] {
+        app.set_wheel(ModelRc::from(Rc::new(VecModel::from(vec![WheelEntry::default(); n]))));
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        slint::platform::update_timers_and_animations();
+        clicks.set(0);
+        let position = slint::LogicalPosition::new(x, 632.0);
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+        ui.window().dispatch_event(WindowEvent::PointerPressed { position, button: PointerEventButton::Left });
+        ui.window().dispatch_event(WindowEvent::PointerReleased { position, button: PointerEventButton::Left });
+        assert_eq!(clicks.get(), 1, "cards={n}");
+    }
+    ui.hide().unwrap();
+}
+
+#[test]
 fn wave_cards_receive_mouse_clicks_on_each_desktop_platform() {
     i_slint_backend_testing::init_no_event_loop();
     for (macos, windows, window_width) in [(false, true), (true, false), (false, false)].into_iter()

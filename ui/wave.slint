@@ -330,9 +330,11 @@ component WaveFilters inherits Rectangle {
 export component WavePage inherits Rectangle {
     property <bool> rich-wave: App.macos || App.windows;
     // Раскладка оригинала: колесо — левые 40%, справа мета с отступами 24 и 48.
-    property <length> wheel-w: root.width * 0.4;
-    property <length> text-x: wheel-w + 24px;
-    property <length> text-w: root.width - text-x - 48px;
+    property <bool> has-wheel: App.wheel.length > 0;
+    property <length> wheel-w: has-wheel ? root.width * 0.4 : 0px;
+    // Без карточек сохраняем размер плеера и фона, но центрируем их в области страницы.
+    property <length> text-w: root.width * 0.6 - 72px;
+    property <length> text-x: has-wheel ? wheel-w + 24px : (root.width - text-w) / 2;
     property <length> cx: text-x + text-w / 2;
     property <length> blob: root.width * (root.rich-wave ? 0.82 : 0.6 * 1.107);
     property <bool> paused: App.has-track && !App.playing;
@@ -358,7 +360,7 @@ export component WavePage inherits Rectangle {
     changed fact => { if App.wave-fact-open { App.close-wave-fact(); } }
 
     if root.rich-wave && App.has-track && App.playing && App.wave-frame.width == 0: Rectangle {
-        x: root.width * 0.14;
+        x: root.has-wheel ? root.width * 0.14 : 0px;
         y: -root.height * 0.14;
         width: root.width;
         height: root.height * 1.14;
