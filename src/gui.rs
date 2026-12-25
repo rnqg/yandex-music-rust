@@ -295,6 +295,7 @@ impl Ctx {
             self.sync_likes(&app);
         }
         if let Some((track, liked)) = self.player.take_like_notice() { self.like_notice(&track, liked); }
+        if crate::config::write_failed(){self.toast("Не удалось сохранить изменения. Проверьте доступ к диску");}
         if let Some(message) = self.player.take_error() { self.toast(message); }
         let (started, volume) = {
             let st = self.st.borrow();
@@ -387,6 +388,7 @@ impl Ctx {
         }
         self.sync_lyric_timer(showing_lyrics && s.playing && visible);
         let Some(t) = s.track.filter(|_| started) else {
+            self.st.borrow_mut().track_id=None;
             app.set_track_id(SharedString::new());
             app.set_title(SharedString::new());
             app.set_artists(SharedString::new());
@@ -424,7 +426,7 @@ impl Ctx {
             if let Some(c) = t.color {
                 app.set_tint(player_tint(c));
                 app.set_accent(rgb(c));
-            } else if cfg!(target_os = "macos") {
+            } else {
                 app.set_tint(Color::from_rgb_u8(20, 20, 20));
                 app.set_accent(Color::from_rgb_u8(255, 255, 0));
             }
@@ -601,10 +603,25 @@ impl Ctx {
                 c.sync_entity_likes();
             }));
         });
+        let wheel_net=net.clone();
+        crate::net::interactive(move||{
+            let mut result=wheel_net.api.wheel();
+            if result.is_err(){
+                std::thread::sleep(Duration::from_millis(650));
+                result=wheel_net.api.wheel();
+            }
+            let _=slint::invoke_from_event_loop(move||with_ctx(|c|{
+                if !c.current_session(&wheel_net){return;}
+                match result{
+                    Ok(items)=>c.set_wheel(items),
+                    Err(e)=>log(format!("wheel: {e}")),
+                }
+            }));
+        });
+        let revision=AI_REVISION.load(Ordering::Acquire);
         crate::net::background(move || {
             let about = api.about();
             let pins = api.pins();
-            let wheel = api.wheel();
             let settings = api.account_settings().ok();
             let less_ai = settings.as_ref().and_then(|v| v.get("aiContentReductionEnabled")).and_then(|v| v.as_bool());
             let collection_hue = settings.as_ref().and_then(|v| v.get("userCollectionHue")).and_then(|v| v.as_f64());
@@ -632,7 +649,7 @@ impl Ctx {
                         Ok(p) => c.set_pins(p),
                         Err(e) => log(format!("pins: {e}")),
                     }
-                    if let Some(on) = less_ai {
+                    if let Some(on) = less_ai.filter(|_|AI_REVISION.load(Ordering::Acquire)==revision) {
                         crate::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
                         app.set_less_ai(on);
                     }
@@ -642,10 +659,6 @@ impl Ctx {
                             .map(|hue| from_hsl((hue + 280.0).rem_euclid(360.0) as f32, 80.0, 46.0))
                             .unwrap_or_default();
                         app.set_collection_color(color);
-                    }
-                    match wheel {
-                        Ok(w) => c.set_wheel(w),
-                        Err(e) => log(format!("wheel: {e}")),
                     }
                 })
             });
@@ -1746,15 +1759,37 @@ fn notifier() -> Arc<dyn Fn() + Send + Sync> {
     })
 }
 
-fn load_assets() -> Option<Sprite> {
-    let mut src = crate::assets::Source::open();
-    if matches!(src, crate::assets::Source::Web(_)) {
-        log("официальное приложение не найдено — шрифты и иконки из веб-версии");
+fn load_assets(ui:&AppWindow){
+    let weak=ui.as_weak();
+    std::thread::spawn(move||{
+        let mut src=crate::assets::Source::open();
+        let sprite=Sprite::load(&mut src);
+        let _=slint::invoke_from_event_loop(move||{
+            if let (Some(ui),Some(sprite))=(weak.upgrade(),sprite){set_icons(&ui,&sprite);}
+        });
+        let fonts=crate::assets::read_fonts(&mut src);
+        if !fonts.is_empty(){
+            let _=slint::invoke_from_event_loop(move||crate::assets::register_fonts(fonts));
+        }
+    });
+}
+
+fn system_dark()->bool{
+    #[cfg(target_os="linux")]
+    {
+        std::thread::spawn(||{
+            let dark = !sys::system_light_theme();
+            let _=slint::invoke_from_event_loop(move||with_ctx(|c|{
+                if c.st.borrow().cfg.theme!="system" {return;}
+                c.st.borrow_mut().dark=dark;
+                let ui=c.ui();
+                ui.global::<Theme>().set_dark(ui.global::<App>().get_page()==Page::Wave||dark);
+            }));
+        });
+        true
     }
-    if !crate::assets::register_fonts(&mut src) {
-        log("шрифты YS Text не найдены — будет системный шрифт");
-    }
-    Sprite::load(&mut src)
+    #[cfg(not(target_os="linux"))]
+    { !sys::system_light_theme() }
 }
 
 thread_local! {
@@ -1763,6 +1798,9 @@ thread_local! {
 }
 
 /// Проверка обновлений в фоне (первая — через 10 с после запуска) и кнопка «Обновить» в тосте.
+static AI_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+static UPDATE_REVISION:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
+
 fn start_updates(ui: &AppWindow) {
     if !crate::update::AVAILABLE {
         return;
@@ -1775,17 +1813,18 @@ fn start_updates(ui: &AppWindow) {
                 std::thread::sleep(Duration::from_secs(60));
                 continue;
             }
+            let revision=UPDATE_REVISION.load(Ordering::Acquire);
             match crate::update::check() {
-                Ok(Some(r)) => {
-                    let weak = weak.clone();
-                    let _ = slint::invoke_from_event_loop(move || {
-                        if let Some(ui) = weak.upgrade() {
-                            ui.global::<App>().set_update_version(r.version.clone().into());
-                            UPDATE.with(|u| *u.borrow_mut() = Some(r));
+                Ok(release)=>{
+                    let weak=weak.clone();
+                    let _=slint::invoke_from_event_loop(move||{
+                        if !crate::update::ENABLED.load(Ordering::Acquire)||revision!=UPDATE_REVISION.load(Ordering::Acquire){return;}
+                        if let Some(ui)=weak.upgrade(){
+                            ui.global::<App>().set_update_version(release.as_ref().map(|r|r.version.clone()).unwrap_or_default().into());
+                            UPDATE.with(|u|*u.borrow_mut()=release);
                         }
                     });
                 }
-                Ok(None) => {}
                 Err(e) => log(format!("обновления: {e}")),
             }
             std::thread::sleep(crate::update::POLL);
@@ -1985,12 +2024,8 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     let dark = match cfg.theme.as_str() {
         "dark" => true,
         "light" => false,
-        _ => !sys::system_light_theme(),
+        _ => system_dark(),
     };
-    let assets = load_assets();
-    if assets.is_none() {
-        log("шрифты и иконки недоступны — нет ни оригинала, ни сети");
-    }
     let ui = AppWindow::new()?;
     if cfg.start_star_prompt(crate::config::now_secs()) {
         cfg.save();
@@ -1999,9 +2034,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     ui.global::<Theme>().set_dark(true);
     let lite = cfg.mode == "lite";
     apply_mode(&ui, lite);
-    if let Some(sprite) = &assets {
-        set_icons(&ui, sprite);
-    }
+    load_assets(&ui);
     load_id_icons(&ui);
     crate::update::ENABLED.store(cfg.check_updates, Ordering::Relaxed);
     start_updates(&ui);
@@ -2573,6 +2606,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     if !start_hidden {
         reveal(&ui);
     }
+    Timer::single_shot(Duration::from_secs(3),crate::update::cleanup);
     if let Some(cfg) = saved_login {
         Timer::single_shot(Duration::ZERO, move || restore_login(cfg));
     } else {
@@ -2583,6 +2617,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
         ctx.st.borrow().cfg.save();
     }
     save_places(&ui, &places);
+    crate::config::flush();
     #[cfg(any(windows, target_os = "macos"))]
     drop(media);
     sys::cleanup();
@@ -2971,8 +3006,8 @@ impl Ctx {
                 self.st.borrow_mut().uid = account.uid.clone();
                 app.set_logged_out(false);
                 self.player.send(Cmd::Login { token, account });
-                if cfg!(target_os = "macos") && !saved {
-                    self.toast("Не удалось сохранить сеанс на этом Mac");
+                if !saved {
+                    self.toast("Сеанс не сохранён. При следующем запуске потребуется вход");
                 }
             }
             (Err(AccountError::Forbidden), _) => {
@@ -3068,6 +3103,7 @@ impl Ctx {
         app.set_search_text(SharedString::new());
         app.set_menu_open(false);
         app.set_less_ai(false);
+        AI_REVISION.fetch_add(1,Ordering::AcqRel);
         crate::api::LESS_AI.store(false, Ordering::Relaxed);
         app.set_wave_filters_open(false);
         app.set_wave_rooms_open(false);
@@ -3468,7 +3504,7 @@ impl Ctx {
             let dark = match mode {
                 "dark" => true,
                 "light" => false,
-                _ => !sys::system_light_theme(),
+                _ => system_dark(),
             };
             app.set_theme_mode(mode.into());
             {
@@ -3600,13 +3636,23 @@ impl Ctx {
                 st.cfg.save();
             }
             "less-ai" => {
+                let Some(net)=self.st.borrow().net.clone() else {return;};
                 let on = !app.get_less_ai();
+                let revision=AI_REVISION.fetch_add(1,Ordering::AcqRel)+1;
                 app.set_less_ai(on);
-                crate::api::LESS_AI.store(on, std::sync::atomic::Ordering::Relaxed);
-                let Some(net) = self.st.borrow().net.clone() else { return };
-                crate::net::background(move || {
-                    if let Err(e) = net.api.set_account_setting("aiContentReductionEnabled", if on { "true" } else { "false" }) {
-                        net.say(format!("Не удалось сохранить настройку: {e}"));
+                crate::api::LESS_AI.store(on,Ordering::Relaxed);
+                crate::net::background(move||{
+                    static SERIAL:std::sync::Mutex<()>=std::sync::Mutex::new(());
+                    let _lock=SERIAL.lock().unwrap();
+                    if AI_REVISION.load(Ordering::Acquire)!=revision{return;}
+                    if let Err(e)=net.api.set_account_setting("aiContentReductionEnabled",if on {"true"}else{"false"}){
+                        let actual=net.api.account_settings().ok().and_then(|v|v.get("aiContentReductionEnabled")?.as_bool()).unwrap_or(!on);
+                        let _=slint::invoke_from_event_loop(move||with_ctx(|c|{
+                            if revision!=AI_REVISION.load(Ordering::Acquire)||!c.current_session(&net){return;}
+                            c.ui().global::<App>().set_less_ai(actual);
+                            crate::api::LESS_AI.store(actual,Ordering::Relaxed);
+                            c.toast(format!("Не удалось сохранить настройку: {e}"));
+                        }));
                     }
                 });
             }
@@ -3661,7 +3707,8 @@ impl Ctx {
             "check-updates" => {
                 let on = !app.get_check_updates();
                 app.set_check_updates(on);
-                crate::update::ENABLED.store(on, Ordering::Relaxed);
+                UPDATE_REVISION.fetch_add(1,Ordering::AcqRel);
+                crate::update::ENABLED.store(on, Ordering::Release);
                 if !on {
                     app.set_update_version(SharedString::new());
                     UPDATE.with(|u| *u.borrow_mut() = None);
@@ -4701,7 +4748,8 @@ impl Ctx {
             for (i, t) in tracks.iter().enumerate() {
                 let audio = playing.as_ref().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf.clone())
                     .or_else(|| player.current_audio().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf));
-                if audio.is_none() && !t.catalog_only && !crate::anticensor::has_recording(&t.id) && saved_already(&dir, t, flac) {
+                let replacement=crate::anticensor::enabled() && (t.catalog_only || audio.as_ref().is_some_and(|b|b.replacement) || crate::anticensor::has_recording(&t.id));
+                if (!replacement && saved_already(&dir,t,flac)) || (replacement && existing_audio(&dir,&format!("{} (без цензуры)",track_file_stem(t)),flac && !t.catalog_only).is_some()) {
                     ok += 1;
                     continue;
                 }
@@ -4713,7 +4761,7 @@ impl Ctx {
                     }
                 }
                 if (i + 1) % 10 == 0 && i + 1 < total {
-                    net.say(format!("Скачано {} из {total}", i + 1));
+                    net.say(format!("Скачано {ok} из {total}, ошибок {failed}"));
                 }
             }
             net.say(if failed == 0 {
@@ -4759,23 +4807,35 @@ fn track_file_stem(t: &Track) -> String {
 
 /// Трек уже скачан: готовый файл (не `.part`) с ненулевым размером.
 fn saved_already(dir: &std::path::Path, t: &Track, flac: bool) -> bool {
-    let stem = track_file_stem(t);
-    ["flac", "mp3", "m4a", "aac", "wav", "ogg"]
-        .iter().take(if flac { 1 } else { 6 })
-        .any(|e| std::fs::metadata(dir.join(format!("{stem}.{e}"))).is_ok_and(|m| m.len() > 0))
+    existing_audio(dir,&track_file_stem(t),flac).is_some()
 }
 
-fn save_buffer(buf: &Arc<crate::stream::Buf>, dir: &std::path::Path, stem: &str) -> Result<std::path::PathBuf, String> {
+fn existing_audio(dir:&std::path::Path,stem:&str,flac:bool)->Option<std::path::PathBuf>{
+    ["flac","mp3","m4a","aac","wav","ogg"].iter().take(if flac {1}else{6})
+        .map(|ext|dir.join(format!("{stem}.{ext}")))
+        .find(|path|path.metadata().is_ok_and(|m|m.is_file()&&m.len()>0))
+}
+
+fn save_buffer(api:&Api,t:&Track,buf: &Arc<crate::stream::Buf>, dir: &std::path::Path, stem: &str) -> Result<std::path::PathBuf, String> {
     use std::io::{Read, Write};
     let mut reader = buf.reader();
     let mut head = [0; 16];
     reader.read_exact(&mut head).map_err(|e| e.to_string())?;
     let suffix = if buf.replacement { " (без цензуры)" } else { "" };
     let path = dir.join(format!("{stem}{suffix}.{}", audio_ext(&head)));
+    if path.metadata().is_ok_and(|m|m.is_file() && m.len()>0){return Ok(path);}
     let mut file = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    if !buf.replacement && audio_ext(&head)=="mp3" && !head.starts_with(b"ID3"){
+        let title=if t.version.is_empty(){t.title.clone()}else{format!("{} ({})",t.title,t.version)};
+        let cover=t.cover_url(400).and_then(|u|api.fetch_bytes(&u).ok());
+        let tags=crate::tags::Tags{title:&title,artist:&t.artists,album:&t.album_title,year:t.year,track:t.position,cover:cover.as_deref()};
+        file.write_all(&crate::tags::id3(&tags)).map_err(|e|e.to_string())?;
+    }
     file.write_all(&head).and_then(|_| std::io::copy(&mut reader, &mut file))
         .and_then(|_| file.as_file().sync_all()).map_err(|e| e.to_string())?;
-    file.persist(&path).map_err(|e| e.to_string())?;
+    if let Err(e)=file.persist_noclobber(&path) {
+        if e.error.kind()!=std::io::ErrorKind::AlreadyExists || !path.metadata().is_ok_and(|m|m.len()>0){return Err(e.error.to_string());}
+    }
     Ok(path)
 }
 
@@ -4803,7 +4863,7 @@ fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool, audio: Op
         crate::anticensor::replacement_audio(&t.id, Duration::from_secs(2)).map(|(buf, _)| buf)
     });
     if let Some(buf) = audio.as_ref() {
-        if reusable_audio(buf, flac, t.catalog_only) { return save_buffer(buf, dir, &stem); }
+        if reusable_audio(buf, flac, t.catalog_only) { return save_buffer(api,t,buf, dir, &stem); }
     }
     if t.catalog_only { return Err("Запись недоступна в каталоге".into()); }
     let parts = tempfile::tempdir_in(dir).map_err(|e| e.to_string())?;
@@ -4817,7 +4877,7 @@ fn save_track(api: &Api, dir: &std::path::Path, t: &Track, flac: bool, audio: Op
             match api.flac_url(&t.id) {
                 Ok(Some(url)) => Ok(url),
                 Ok(None) => match audio.as_ref() {
-                    Some(buf) => return save_buffer(buf, dir, &stem),
+                    Some(buf) => return save_buffer(api,t,buf, dir, &stem),
                     None => api.stream_url(&t.id),
                 },
                 Err(e) => Err(e),

@@ -1392,7 +1392,7 @@ fn test_track_for(rate: u32, bpm: f32, root: f32, duration: u32) -> Arc<Buf> {
     }
 
 #[cfg(test)]
-pub(super) fn model_playback_check() {
+pub(super) fn model_playback_check() -> Vec<f32> {
     let a=test_track(44100,120.0,220.0);
     let b=test_track(48000,126.0,330.0);
     let c=test_track(44100,128.0,440.0);
@@ -1423,6 +1423,7 @@ pub(super) fn model_playback_check() {
     assert_eq!(expected.len(),rate as usize*channels);
     assert!(rendered[rendered.len()-expected.len()..].iter().zip(expected).all(|(x,y)|(x-y).abs()<0.00001));
     assert!(prepare(&a,&b,26.0,26.0,0.0,6,||false).is_err());
+    rendered
 }
 
 #[cfg(test)]

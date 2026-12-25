@@ -153,6 +153,10 @@ pub(crate) fn set_enabled(enabled: bool) {
                 if hybrid_ready(){report(generation, "Готово".into());}
             }
             Err(error) if active(generation).is_ok() => {
+                let mut loaded = sessions().lock().unwrap();
+                if active(generation).is_err() { return; }
+                loaded.clear();
+                drop(loaded);
                 crate::config::log(format!("расширенный автомикс: {error}"));
                 report(generation, "Ошибка загрузки · повторите включение".into());
             }
@@ -436,7 +440,7 @@ fn prepare(generation: u64) -> Result<()> {
             let started = std::time::Instant::now();
             let load=path(model,generation,completed).and_then(|path|{
                 report(generation,"Подготовка моделей…".into());
-                load_session(environment,&path,model,generation,false)
+                load_session(environment,&path,model,generation,model.name == TRACKER.name)
             });
             #[cfg(test)]
             println!("session {} {:?}", model.name, started.elapsed());
@@ -558,11 +562,25 @@ mod tests {
         assert!(hybrid_ready(),"{}",status());
         assert_eq!(layers.voice.len(),pcm.len());
         assert!(layers.bass.iter().chain(&layers.other).chain(&layers.voice).all(|x|x.is_finite()));
-        super::super::advanced::model_playback_check();
+        let mixed=super::super::advanced::model_playback_check();
+        assert!(!mixed.is_empty());
         #[cfg(target_os = "macos")]
         {
             let accelerated = sessions().lock().unwrap()[TRACKER.name].fallback.is_some();
+            assert!(!accelerated);
+            let generation=GENERATION.load(Ordering::Acquire);
+            let file=path(&TRACKER,generation,0).unwrap();
+            let candidate=load_session(environment().unwrap(),&file,&TRACKER,generation,false).unwrap();
+            let accelerated=candidate.fallback.is_some();
+            if accelerated { sessions().lock().unwrap().insert(TRACKER.name,candidate); }
             if accelerated {
+                let reference=super::super::advanced::model_playback_check();
+                assert_eq!(mixed.len(),reference.len());
+                let (energy,delta)=mixed.iter().zip(&reference).fold((0.0f64,0.0f64),|(sum,d),(&x,&y)|{
+                    (sum+f64::from(y).powi(2),d+f64::from(x-y).powi(2))
+                });
+                println!("Studio A/B {} samples, relative RMS {:.9}",mixed.len(),(delta/energy).sqrt());
+                assert!(energy>0.0 && delta<energy*1e-6);
                 let mut attempts = 0;
                 let signal = Tensor::from_array(([1, 1500, 128], vec![0.0_f32; 1500 * 128])).unwrap();
                 let result = run(&TRACKER, |session| {

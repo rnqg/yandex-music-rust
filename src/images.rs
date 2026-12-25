@@ -18,7 +18,7 @@ const WORKERS: usize = 4;
 
 /// (адрес, размер, можно отменить при уходе со страницы)
 type Queue = Arc<(Mutex<Vec<(String, u32, bool)>>, Condvar)>;
-type Waiter = Box<dyn FnOnce(&Image)>;
+type Waiter = (bool, Box<dyn FnOnce(&Image)>);
 
 struct Entry {
     image: Image,
@@ -46,19 +46,16 @@ thread_local! {
 }
 
 fn decode(bytes: &[u8], px: u32) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let mut img = image::load_from_memory(bytes).ok()?.to_rgba8();
-    if img.width() > px || img.height() > px {
-        let (w, h) = if img.width() >= img.height() {
-            (px, (px as u64 * img.height() as u64 / img.width() as u64).max(1) as u32)
-        } else {
-            ((px as u64 * img.width() as u64 / img.height() as u64).max(1) as u32, px)
-        };
-        img = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
-    }
+    let (width,height)=image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+    if px==0 || width==0 || height==0 || u64::from(width)*u64::from(height)>16_777_216 {return None;}
+    let img=image::load_from_memory(bytes).ok()?;
+    let img=if width>px || height>px {img.resize(px,px,image::imageops::FilterType::Triangle)}else{img};
+    let img=img.into_rgba8();
     Some(SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height()))
 }
 
 fn worker(http: Client, queue: Queue) {
+    let mut turns=0u8;
     loop {
         let (url, px) = {
             let (lock, cv) = &*queue;
@@ -66,7 +63,8 @@ fn worker(http: Client, queue: Queue) {
             while q.is_empty() {
                 q = cv.wait(q).unwrap();
             }
-            let (url, px, _) = q.pop().unwrap();
+            turns=turns.wrapping_add(1);
+            let (url,px,_)=if turns.is_multiple_of(8){q.remove(0)}else{q.pop().unwrap()};
             (url, px)
         };
         let src = url.rsplit_once('#').map_or(url.as_str(), |(u, _)| u);
@@ -74,10 +72,17 @@ fn worker(http: Client, queue: Queue) {
             .get(src)
             .send()
             .and_then(|r| r.error_for_status())
-            .and_then(|r| r.bytes())
             .map_err(|e| log(format!("обложка {url}: {}", crate::config::chain(&e))))
             .ok()
-            .and_then(|b| decode(&b, px));
+            .and_then(|r|{
+                use std::io::Read;
+                const CAP:u64=12<<20;
+                if r.content_length().is_some_and(|n|n>CAP){return None;}
+                let mut bytes=Vec::new();
+                r.take(CAP+1).read_to_end(&mut bytes).ok()?;
+                if bytes.len() as u64>CAP{return None;}
+                decode(&bytes,px)
+            });
         let _ = slint::invoke_from_event_loop(move || {
             CURRENT.with(|c| {
                 if let Some(images) = c.borrow().as_ref() {
@@ -129,12 +134,24 @@ impl Images {
             return;
         }
         let first = !inner.waiting.contains_key(url);
-        inner.waiting.entry(url.to_string()).or_default().push(Box::new(f));
+        inner.waiting.entry(url.to_string()).or_default().push((cancellable,Box::new(f)));
         drop(inner);
+        let (lock,cv)=&*self.queue;
         if first {
-            let (lock, cv) = &*self.queue;
-            lock.lock().unwrap().push((url.to_string(), px, cancellable));
+            let mut queue=lock.lock().unwrap();
+            if queue.len()>=1024 {
+                if let Some(idx)=queue.iter().position(|v|v.2) {
+                    let dropped=queue.remove(idx);
+                    self.inner.borrow_mut().waiting.remove(&dropped.0);
+                } else if cancellable {
+                    self.inner.borrow_mut().waiting.remove(url);
+                    return;
+                }
+            }
+            queue.push((url.to_string(),px,cancellable));
             cv.notify_one();
+        } else if !cancellable {
+            if let Some(entry)=lock.lock().unwrap().iter_mut().find(|e|e.0==url){entry.2=false;}
         }
     }
 
@@ -146,6 +163,7 @@ impl Images {
         q.retain(|e| !e.2);
         drop(q);
         let mut inner = self.inner.borrow_mut();
+        for group in inner.waiting.values_mut(){group.retain(|(cancel,_)| !cancel);}
         for u in dropped {
             inner.waiting.remove(&u);
         }
@@ -190,8 +208,22 @@ impl Images {
         inner.cache.insert(url, Entry { image: image.clone(), bytes, tick });
         Self::evict(&mut inner, BUDGET[self.lite.get() as usize]);
         drop(inner);
-        for w in waiters {
+        for (_,w) in waiters {
             w(&image);
         }
+    }
+}
+
+#[test]
+fn shared_cover_keeps_persistent_subscribers_in_either_order(){
+    for first in [true,false] {
+        let a=Images{inner:Default::default(),queue:Default::default(),lite:Default::default()};
+        a.request("cover",80,first,|_|{});
+        a.request("cover",80,!first,|_|{});
+        a.get_cancellable("old",80,|_|{});
+        a.cancel_pending();
+        assert_eq!(a.queue.0.lock().unwrap().len(),1);
+        assert_eq!(a.inner.borrow().waiting["cover#80"].len(),1);
+        assert!(!a.inner.borrow().waiting.contains_key("old#80"));
     }
 }

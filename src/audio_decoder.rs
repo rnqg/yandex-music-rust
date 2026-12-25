@@ -29,6 +29,7 @@ pub(crate) struct Decoder {
     rate: u32,
     channels: u16,
     ended: bool,
+    failed: bool,
     intro: Option<Intro>,
 }
 
@@ -44,7 +45,7 @@ impl Decoder {
         let time_base = track.codec_params.time_base;
         let duration = time_base.zip(track.codec_params.n_frames).map(|(base, n)| base.calc_time(n).into());
         let mut source = Self { format, codec, track_id, time_base, duration, samples: None,
-            offset: 0, rate: 0, channels: 0, ended: false, intro: None };
+            offset: 0, rate: 0, channels: 0, ended: false, failed:false, intro: None };
         source.fill(None)?;
         Ok(source)
     }
@@ -86,6 +87,8 @@ impl Decoder {
     pub(crate) fn preview_intro(&mut self, prepared: &Self) {
         self.intro.clone_from(&prepared.intro);
     }
+
+    pub(crate) fn failed(&self)->bool {self.failed}
 
     fn fill(&mut self, target: Option<u64>) -> Result<()> {
         let mut errors = 0;
@@ -131,7 +134,11 @@ impl Iterator for Decoder {
         }
         if self.offset == self.samples.as_ref()?.samples().len() {
             if self.ended { return None; }
-            if self.fill(None).is_err() { self.ended = true; return None; }
+            if let Err(err)=self.fill(None) {
+                self.failed = !matches!(err,Error::IoError(e) if e.kind()==std::io::ErrorKind::UnexpectedEof);
+                self.ended=true;
+                return None;
+            }
         }
         let sample = self.samples.as_ref()?.samples()[self.offset];
         self.offset += 1;
@@ -163,6 +170,7 @@ impl Source for Decoder {
         self.ended = true;
         self.fill(Some(target.unwrap_or(seek.required_ts))).map_err(map_err)?;
         self.ended = false;
+        self.failed=false;
         self.offset += channel.min(usize::from(self.channels) - 1);
         Ok(())
     }

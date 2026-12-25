@@ -148,6 +148,8 @@ pub struct Eq<S> {
     count: u32,
     fade: crate::crossfade::Envelope,
     frame_gain: f32,
+    peak_gain:f32,
+    release:f32,
     mix_low: [f32; 8],
     mix_alpha: f32,
     mix_upper: [f32; 8],
@@ -163,7 +165,8 @@ impl<S: Source<Item = f32>> Eq<S> {
         let mix_alpha = 1.0 - (-std::f32::consts::TAU * 160.0 / inner.sample_rate().max(1) as f32).exp();
         let upper_alpha = 1.0 - (-std::f32::consts::TAU * 2600.0 / inner.sample_rate().max(1) as f32).exp();
         let echo = Echo::new(inner.sample_rate(), inner.channels());
-        let mut eq = Eq { inner, params, version: 0, on: false, preamp: 1.0, bands: Vec::with_capacity(10), state: Vec::new(), ch: 0, count: 0, fade, frame_gain: 1.0,
+        let release=1.0-(-1.0/(0.18*inner.sample_rate().max(1) as f32)).exp();
+        let mut eq = Eq { peak_gain:1.0,release,inner, params, version: 0, on: false, preamp: 1.0, bands: Vec::with_capacity(10), state: Vec::new(), ch: 0, count: 0, fade, frame_gain: 1.0,
             mix_low: [0.0; 8], mix_alpha, mix_upper: [0.0; 8], upper_alpha, echo,
             #[cfg(any(windows, target_os = "macos"))]
             mono: 0.0,
@@ -231,7 +234,7 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
                 s[2] = out;
                 y = out;
             }
-            y = y.clamp(-1.0, 1.0);
+
         }
         if ch == 0 { self.frame_gain = self.fade.frame(); }
         let dry = y;
@@ -246,6 +249,11 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
             } else { self.echo.milliseconds = 0; }
         }
         y *= self.fade.headroom;
+        if self.on {
+            if ch==0 {self.peak_gain+=(1.0-self.peak_gain)*self.release;}
+            if y.abs()*self.peak_gain>0.96 {self.peak_gain=0.92/y.abs();}
+            y*=self.peak_gain;
+        }
         #[cfg(any(windows, target_os = "macos"))]
         if self.params.spectrum.active.load(Ordering::Relaxed) {
             self.mono += y;
@@ -278,6 +286,7 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.peak_gain=1.0;
         self.state.fill([[0.0; 4]; 10]);
         self.mix_low.fill(0.0);
         self.mix_upper.fill(0.0);
@@ -292,6 +301,23 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
 mod tests {
     use super::*;
     use rodio::buffer::SamplesBuffer;
+
+    #[test]
+    fn boosted_tone_keeps_peak_margin_and_dynamics() {
+        for gain in [6.0,12.0] {
+            let params=Arc::new(EqParams::default());
+            let mut bands=[0.0;10];
+            bands[4]=gain;
+            let mut freq=FREQS;
+            freq[4]=1000.0;
+            params.set(true,1.0,&bands,&freq,&[1.0;10]);
+            let input:Vec<_>=(0..96000).map(|i|0.8*((i/2) as f32*std::f32::consts::TAU/48.0).sin()).collect();
+            let output:Vec<_>=Eq::new(SamplesBuffer::new(2,48000,input),params,Default::default()).collect();
+            assert!(output.iter().all(|v|v.abs()<0.981));
+            assert!(output[48000..].iter().any(|v|v.abs()>0.9));
+            assert!(output[48000..].iter().filter(|v|v.abs()>0.97).count()<6000);
+        }
+    }
 
     fn level(tone: f32, center: f32, q: f32, on: bool) -> f32 {
         let rate = 48000;

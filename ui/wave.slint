@@ -330,8 +330,8 @@ component WaveFilters inherits Rectangle {
 export component WavePage inherits Rectangle {
     property <bool> rich-wave: App.macos || App.windows;
     // Раскладка оригинала: колесо — левые 40%, справа мета с отступами 24 и 48.
-    property <length> wheel-w: root.width * 0.4;
-    property <length> text-x: wheel-w + 24px;
+    property <length> wheel-w: App.wheel.length > 0 ? root.width * 0.4 : 0px;
+    property <length> text-x: App.wheel.length > 0 ? wheel-w + 24px : 48px;
     property <length> text-w: root.width - text-x - 48px;
     property <length> cx: text-x + text-w / 2;
     property <length> blob: root.width * (root.rich-wave ? 0.82 : 0.6 * 1.107);

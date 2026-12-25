@@ -22,7 +22,7 @@ pub struct Config {
     /// Токен открытым текстом: старый формат или Linux без связки ключей. Как только спрятать есть
     /// куда, при запуске переносится туда.
     #[cfg(not(target_os = "macos"))]
-    #[serde(rename = "token", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "token", skip_serializing)]
     token_plain: Option<String>,
     /// Unix-время, когда токен истечёт.
     pub token_expires: Option<u64>,
@@ -170,6 +170,52 @@ enum StarPrompt {
     Shown,
 }
 
+type SaveTask=Box<dyn FnOnce()->std::io::Result<()>+Send>;
+enum SaveRequest {
+    Write(PathBuf,SaveTask),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+static SAVE_ERROR:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static WRITER:std::sync::LazyLock<std::sync::mpsc::Sender<SaveRequest>>=std::sync::LazyLock::new(||{
+    let (tx,rx)=std::sync::mpsc::channel();
+    std::thread::spawn(move||{
+        while let Ok(first)=rx.recv(){
+            let mut work=std::collections::BTreeMap::new();
+            let mut done=None;
+            for req in std::iter::once(first).chain(rx.try_iter()).take(128) {
+                match req {
+                    SaveRequest::Write(path,f)=>{work.insert(path,f);}
+                    SaveRequest::Flush(reply)=>{done=Some(reply);break;}
+                }
+            }
+            for job in work.into_values(){
+                if let Err(e)=job(){
+                    log(format!("Не удалось сохранить данные: {e}"));
+                    SAVE_ERROR.store(true,std::sync::atomic::Ordering::Release);
+                }
+            }
+            if let Some(reply)=done{let _=reply.send(());}
+        }
+    });
+    tx
+});
+
+pub(crate) fn enqueue_write(path:PathBuf,task:impl FnOnce()->std::io::Result<()>+Send+'static){
+    if WRITER.send(SaveRequest::Write(path,Box::new(task))).is_err(){
+        SAVE_ERROR.store(true,std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(crate) fn flush(){
+    let (tx,rx)=std::sync::mpsc::channel();
+    if WRITER.send(SaveRequest::Flush(tx)).is_ok(){let _=rx.recv();}
+}
+
+pub(crate) fn write_failed()->bool{
+    SAVE_ERROR.swap(false,std::sync::atomic::Ordering::AcqRel)
+}
+
 impl Config {
     pub fn start_star_prompt(&mut self, now: u64) -> bool {
         if now == 0 || !matches!(self.star_prompt, StarPrompt::New) {
@@ -252,6 +298,13 @@ impl Config {
         self.token_expires = resolved.token_expires;
         let Some(sealed) = sealed else { return true };
         if !sealed {
+            #[cfg(not(target_os="macos"))]
+            {
+                self.token_sealed=None;
+                self.token_plain=None;
+                self.refresh_sealed=None;
+                self.save();
+            }
             return false;
         }
         #[cfg(not(target_os = "macos"))]
@@ -274,23 +327,27 @@ impl Config {
 
     #[cfg(not(target_os = "macos"))]
     pub fn seal_credentials(&mut self) -> bool {
-        if let Some(t) = &self.token {
-            self.token_sealed = crate::secret::seal("token", t);
-        }
-        self.refresh_sealed = self.refresh_token.as_deref().and_then(|token| crate::secret::seal("refresh", token));
-        self.token_plain = if self.token_sealed.is_none() {
-            self.token.clone()
-        } else {
-            None
-        };
-        true
+        let access=self.token.as_deref().and_then(|v|crate::secret::seal("token",v));
+        let refresh=self.refresh_token.as_deref().and_then(|v|crate::secret::seal("refresh",v));
+        self.token_plain=None;
+        self.token_sealed=access;
+        self.refresh_sealed=refresh;
+        (self.token.is_none() || self.token_sealed.is_some()) && (self.refresh_token.is_none() || self.refresh_sealed.is_some())
     }
 
-    pub fn save(&self) {
-        self.write_config();
+    pub fn save(&self){
+        let snapshot=self.clone();
+        enqueue_write(dir().join("config.json"),move||{
+            if snapshot.persist(){Ok(())}else{Err(std::io::Error::other("config.json"))}
+        });
     }
 
-    fn write_config(&self) -> bool {
+    fn write_config(&self)->bool{
+        flush();
+        self.persist()
+    }
+
+    fn persist(&self) -> bool {
         let dir = dir();
         let Ok(s) = serde_json::to_string_pretty(self) else { return false };
         let tmp = dir.join("config.json.tmp");
@@ -306,29 +363,29 @@ impl Config {
     }
 
     pub fn forget_login(&mut self) -> bool {
-        #[cfg(target_os = "macos")]
-        if crate::session_file::remove(&crate::session_file::directory()).is_err() {
-            return false;
-        }
-        self.token = None;
-        self.refresh_token = None;
-        self.token_expires = None;
-        #[cfg(not(target_os = "macos"))]
+        let mut cleared=self.clone();
+        cleared.token=None;
+        cleared.refresh_token=None;
+        cleared.token_expires=None;
+        #[cfg(not(target_os="macos"))]
         {
-            self.token_sealed = None;
-            self.token_plain = None;
-            self.refresh_sealed = None;
+            cleared.token_sealed=None;
+            cleared.token_plain=None;
+            cleared.refresh_sealed=None;
+        }
+        if !cleared.write_config(){return false;}
+        #[cfg(target_os="macos")]
+        if crate::session_file::remove(&crate::session_file::directory()).is_err(){return false;}
+        #[cfg(not(target_os="macos"))]
+        {
             crate::secret::forget("token");
             crate::secret::forget("refresh");
         }
-        self.save();
+        *self=cleared;
         true
     }
-
 }
 
-/// На Linux без связки ключей токен лежит открытым текстом, поэтому файл сразу создаётся
-/// только для владельца, а не получает права после записи.
 fn write_private(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     let mut o = std::fs::OpenOptions::new();

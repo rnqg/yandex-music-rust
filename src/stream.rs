@@ -159,6 +159,12 @@ impl Buf {
         Arc::new(Self { state: Mutex::new(state), finished: OnceLock::from(Storage::Memory(bytes)), ..Default::default() })
     }
 
+    #[cfg(test)]
+    pub(crate) fn interrupted(bytes:Vec<u8>)->Arc<Self>{
+        let state=State{len:Some(bytes.len() as u64*5),data:Storage::Memory(bytes),err:Some("disconnect".into()),done:true,..Default::default()};
+        Arc::new(Self{state:Mutex::new(state),..Default::default()})
+    }
+
     pub fn finish_probe(&self) {
         self.state.lock().unwrap().probe_until = None;
     }
@@ -179,8 +185,10 @@ impl Buf {
     /// Ждёт, пока придёт больше `pos` байтов или загрузка закончится.
     fn wait_past(&self, pos: u64) -> io::Result<MutexGuard<'_, State>> {
         let mut st = self.state.lock().unwrap();
+        let deadline=Instant::now()+STALL;
         while st.data.len() <= pos && !st.done {
-            let timeout = st.probe_until.map_or(STALL, |end| end.saturating_duration_since(Instant::now()));
+            let timeout=st.probe_until.unwrap_or(deadline).min(deadline).saturating_duration_since(Instant::now());
+            if timeout.is_zero(){return Err(io::Error::new(io::ErrorKind::TimedOut,"истекло время загрузки"));}
             let (next, t) = self.cv.wait_timeout(st, timeout).unwrap();
             st = next;
             if t.timed_out() && st.data.len() <= pos && !st.done {

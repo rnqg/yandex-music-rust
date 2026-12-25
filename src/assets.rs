@@ -134,7 +134,7 @@ impl WebCache {
         }
         let file = self.dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
         if let Ok(b) = std::fs::read(&file) {
-            if !b.is_empty() {
+            if (rel.ends_with(".woff") && woff_to_sfnt(&b).is_some()) || (rel.ends_with(".svg") && b.windows(4).take(512).any(|s|s==b"<svg")) {
                 return Some(b);
             }
         }
@@ -221,19 +221,16 @@ const FONTS: &[&str] = &[
     "YSMusic-HeadlineBold",
 ];
 
-pub fn register_fonts(asar: &mut Source) -> bool {
+pub fn read_fonts(asar:&mut Source)->Vec<Vec<u8>> {
+    FONTS.iter().filter_map(|name|asar.read(&format!("app/fonts/{name}.woff")).and_then(|w|woff_to_sfnt(&w))).collect()
+}
+
+pub fn register_fonts(fonts:Vec<Vec<u8>>) {
     use slint::fontique_011::fontique;
-    let mut collection = slint::fontique_011::shared_collection();
-    let mut ok = false;
-    for name in FONTS {
-        let Some(sfnt) = asar.read(&format!("app/fonts/{name}.woff")).and_then(|w| woff_to_sfnt(&w)) else {
-            log(format!("шрифт {name} не найден"));
-            continue;
-        };
-        collection.register_fonts(fontique::Blob::new(std::sync::Arc::new(sfnt)), None);
-        ok = true;
+    let mut collection=slint::fontique_011::shared_collection();
+    for sfnt in fonts {
+        collection.register_fonts(fontique::Blob::new(std::sync::Arc::new(sfnt)),None);
     }
-    ok
 }
 
 /// Символы спрайта как отдельные SVG. `currentColor` становится белым, цвет задаёт `colorize` в Slint.

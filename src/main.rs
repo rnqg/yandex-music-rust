@@ -94,11 +94,17 @@ fn main() -> Result<(), slint::PlatformError> {
     // По app_id (Wayland) и WM_CLASS (X11) окружение находит .desktop и значок.
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id(env!("CARGO_PKG_NAME"))?;
-    update::cleanup();
     sys::refresh_autostart();
     // Без трея на Linux спрятанное окно было бы не вернуть.
     let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--tray");
-    gui::run(start_hidden, cfg)
+    let result=gui::run(start_hidden,cfg);
+    #[cfg(windows)]
+    if result.is_err() && after_update {
+        if let Ok(exe)=std::env::current_exe(){
+            if let Err(e)=update::rollback(&exe){config::log(format!("Ошибка восстановления: {e}"));}
+        }
+    }
+    result
 }
 
 #[cfg(windows)]

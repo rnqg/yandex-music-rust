@@ -114,6 +114,7 @@ pub struct WaveHistory {
 
 impl WaveHistory {
     pub fn load(dir: &Path, uid: &str, now: u64) -> Self {
+        crate::config::flush();
         let path = dir.join(format!("wave-history-{:x}.json", Sha256::digest(uid.as_bytes())));
         let times = std::fs::read(&path).ok().and_then(|v| serde_json::from_slice(&v).ok()).unwrap_or_default();
         let mut history = Self { times, path };
@@ -133,13 +134,15 @@ impl WaveHistory {
         self.prune(now);
         self.times.insert(id.to_owned(), now);
         if self.path.as_os_str().is_empty() { return Ok(()); }
-        if let Some(parent) = self.path.parent() { std::fs::create_dir_all(parent)?; }
-        let tmp = self.path.with_extension(format!("{}.new", std::process::id()));
-        let result = (|| {
-            std::fs::write(&tmp, serde_json::to_vec(&self.times)?)?;
-            std::fs::rename(&tmp, &self.path)
-        })();
-        if result.is_err() { let _ = std::fs::remove_file(tmp); }
-        result
+        let path=self.path.clone();
+        let times=self.times.clone();
+        crate::config::enqueue_write(path.clone(),move||{
+            if let Some(dir)=path.parent(){std::fs::create_dir_all(dir)?;}
+            let tmp=path.with_extension(format!("{}.new",std::process::id()));
+            let result=std::fs::write(&tmp,serde_json::to_vec(&times)?).and_then(|_|std::fs::rename(&tmp,path));
+            if result.is_err(){let _=std::fs::remove_file(tmp);}
+            result
+        });
+        Ok(())
     }
 }

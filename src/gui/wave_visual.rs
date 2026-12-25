@@ -53,16 +53,20 @@ impl WaveVisual {
             let weak = Rc::downgrade(&state);
             let window = ui.as_weak();
             let mut animation = Animation::new();
+            let mut cadence=Duration::from_millis(33);
             state.fallback.start(slint::TimerMode::Repeated, Duration::from_millis(400), move || {
                 let (Some(wave), Some(ui)) = (weak.upgrade(), window.upgrade()) else { return };
                 let style = wave.style.get();
                 if !wave.enabled.get() || !style.playing { return; }
                 let gpu = wave.last_gpu.get().is_some_and(|at| at.elapsed() < Duration::from_millis(350));
-                let interval = Duration::from_millis(if gpu { 400 } else { 40 });
+                let interval = Duration::from_millis(if gpu { 400 } else { cadence.as_millis() as u64 });
                 if wave.fallback.interval() != interval { wave.fallback.set_interval(interval); }
                 if !gpu {
                     wave.spectrum.active.store(true, Ordering::Relaxed);
+                    let start=Instant::now();
                     let frame = software_frame(&animation.advance(style, &wave.spectrum));
+                    let target=(start.elapsed().as_millis()*5).clamp(16,66) as u64;
+                    cadence=Duration::from_millis((cadence.as_millis() as u64*7+target)/8);
                     ui.global::<App>().set_wave_frame(Image::from_rgba8(frame));
                 }
             });

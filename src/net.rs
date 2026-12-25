@@ -43,23 +43,32 @@ struct Slot {
 
 type Work = Box<dyn FnOnce() + Send>;
 
-pub(crate) fn background(task: impl FnOnce() + Send + 'static) {
-    static POOL: std::sync::LazyLock<std::sync::mpsc::Sender<Work>> = std::sync::LazyLock::new(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Work>();
-        let receive = Arc::new(Mutex::new(receive));
-        for _ in 0..6 {
-            let receive = receive.clone();
-            std::thread::spawn(move || loop {
-                let job = receive.lock().unwrap().recv();
-                match job {
-                    Ok(run) => run(),
-                    Err(_) => break,
-                }
-            });
-        }
-        send
-    });
-    let _ = POOL.send(Box::new(task));
+fn pool(n:usize)->std::sync::mpsc::Sender<Work>{
+    let (send, receive) = std::sync::mpsc::channel::<Work>();
+    let receive = Arc::new(Mutex::new(receive));
+    for _ in 0..n {
+        let receive=receive.clone();
+        std::thread::spawn(move||loop{
+            let job=receive.lock().unwrap().recv();
+            match job { Ok(run)=>run(),Err(_)=>break }
+        });
+    }
+    send
+}
+
+pub(crate) fn background(task: impl FnOnce()+Send+'static){
+    static POOL:std::sync::LazyLock<std::sync::mpsc::Sender<Work>>=std::sync::LazyLock::new(||pool(5));
+    let _=POOL.send(Box::new(task));
+}
+
+pub(crate) fn interactive(task:impl FnOnce()+Send+'static){
+    static POOL:std::sync::LazyLock<std::sync::mpsc::Sender<Work>>=std::sync::LazyLock::new(||pool(2));
+    let _=POOL.send(Box::new(task));
+}
+
+pub(crate) fn playback(task:impl FnOnce()+Send+'static){
+    static POOL:std::sync::LazyLock<std::sync::mpsc::Sender<Work>>=std::sync::LazyLock::new(||pool(3));
+    let _=POOL.send(Box::new(task));
 }
 
 type Store = Arc<Mutex<HashMap<String, Slot>>>;
@@ -260,6 +269,12 @@ impl Net {
                 return s.data.clone();
             }
         }
+        if key.starts_with("search:") && st.len()>40 {
+            let mut pending=st.iter().filter(|(k,s)|k.starts_with("search:")&&s.loading).map(|(k,s)|(s.at,k.clone())).collect::<Vec<_>>();
+            pending.sort_unstable();
+            let remove=pending.len().saturating_sub(6);
+            for (_,key) in pending.into_iter().take(remove){st.remove(&key);}
+        }
         st.insert(cache_key.to_string(), Slot { lyrics_track: track.cloned(), data: None, loading: true, refresh_again: false, at: Instant::now() });
         drop(st);
         self.load(key, cache_key.into_owned(), track.cloned());
@@ -289,7 +304,10 @@ impl Net {
 
     fn load(&self, key: &str, cache_key: String, track: Option<Track>) {
         let (api, uid, store, notify, key) = (self.api.clone(), self.uid.clone(), self.store.clone(), self.notify.clone(), key.to_string());
-        background(move || loop {
+        let key_is_interactive=key.starts_with("lyrics:")||key.starts_with("album:")||key.starts_with("playlist:");
+        let search=key.starts_with("search:");
+        let execute=move || loop {
+            if search && !store.lock().unwrap().contains_key(&cache_key){return;}
             let res = fetch(&api, &uid, &key, track.as_ref()).map(Arc::new);
             if let Err(e) = &res {
                 log(format!("{key}: {e}"));
@@ -309,7 +327,8 @@ impl Net {
             drop(st);
             notify();
             break;
-        });
+        };
+        if search||key_is_interactive {interactive(execute);}else{background(execute);}
     }
 
     pub fn say(&self, msg: impl Into<String>) {

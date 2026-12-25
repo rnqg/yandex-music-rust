@@ -63,6 +63,18 @@ impl Conn {
             let Some(pipe) = open_pipe(i) else {
                 continue;
             };
+            #[cfg(unix)]
+            {
+                let limit=Some(Duration::from_secs(4));
+                pipe.set_read_timeout(limit).map_err(|e|e.to_string())?;
+                pipe.set_write_timeout(limit).map_err(|e|e.to_string())?;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::io::AsRawHandle;
+                use windows_sys::Win32::System::Pipes::{SetNamedPipeHandleState,PIPE_NOWAIT};
+                if unsafe{SetNamedPipeHandleState(pipe.as_raw_handle(),&PIPE_NOWAIT,std::ptr::null(),std::ptr::null())}==0 {continue;}
+            }
             let mut c = Conn { pipe, nonce: 0 };
             c.send(0, &json!({ "v": 1, "client_id": app_id }))?;
             let (op, v) = c.recv()?;
@@ -88,16 +100,32 @@ impl Conn {
         self.pipe.write_all(&buf).map_err(|e| format!("запись в Discord: {e}"))
     }
 
+    fn read_until(&mut self,mut dst:&mut [u8],deadline:Instant)->Result<(),String>{
+        while !dst.is_empty() {
+            if Instant::now()>=deadline{return Err("Discord не отвечает".into());}
+            match self.pipe.read(dst) {
+                Ok(0)=>return Err("Discord отключился".into()),
+                Ok(n)=>dst=&mut dst[n..],
+                Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>continue,
+                #[cfg(windows)]
+                Err(e) if e.raw_os_error()==Some(232)=>thread::sleep(Duration::from_millis(15)),
+                Err(e)=>return Err(e.to_string()),
+            }
+        }
+        Ok(())
+    }
+
     fn recv(&mut self) -> Result<(u32, Value), String> {
         let mut h = [0u8; 8];
-        self.pipe.read_exact(&mut h).map_err(|e| format!("чтение из Discord: {e}"))?;
+        let deadline=Instant::now()+Duration::from_secs(4);
+        self.read_until(&mut h,deadline)?;
         let op = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
         let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
         if len > 1 << 20 {
             return Err("слишком большой ответ Discord".into());
         }
         let mut b = vec![0u8; len];
-        self.pipe.read_exact(&mut b).map_err(|e| format!("чтение из Discord: {e}"))?;
+        self.read_until(&mut b,deadline)?;
         Ok((op, serde_json::from_slice(&b).unwrap_or(Value::Null)))
     }
 
