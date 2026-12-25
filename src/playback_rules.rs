@@ -62,48 +62,6 @@ impl PlaybackRules {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn filters_versions_and_credited_artists_except_manual_selections() {
-        let mut rules = PlaybackRules::default();
-        let track = |title: &str, version: &str| crate::api::parse_track(&json!({
-            "id":1,"title":title,"version":version,"artists":[{"id":8,"name":"А"},{"id":9,"name":"Б"}]
-        })).unwrap();
-        let original = track("Live Forever", "");
-        assert!(rules.allows(&original, true));
-        for version in ["Sped Up", "Slowed + Reverb", "Club Remix", "Live at Wembley"] {
-            assert!(!rules.allows(&track("Song", version), true));
-        }
-        assert!(!rules.allows(&track("Song (DJ Remix)", ""), true));
-        rules.skip_live = false;
-        assert!(rules.allows(&track("Song — Live", ""), true));
-        rules.blocked.insert("9".into(), "Б".into());
-        assert!(!rules.allows(&original, false));
-        rules.block_features = false;
-        assert!(rules.allows(&original, false));
-        rules.blocked.insert("8".into(), "А".into());
-        let mut requested = original;
-        requested.user_requested = true;
-        assert!(rules.allows(&requested, true));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn daily_window_survives_restart_and_is_scoped_to_account() {
-        let dir = tempfile::tempdir().unwrap();
-        let start = 90000;
-        WaveHistory::load(dir.path(), "alice", start).record("42", start).unwrap();
-        let restored = WaveHistory::load(dir.path(), "alice", start + 20);
-        assert!(restored.contains("42", start + DAY - 1));
-        assert!(!restored.contains("42", start + DAY));
-        assert!(!WaveHistory::load(dir.path(), "bob", start + 20).contains("42", start + 20));
-    }
-}
-
 const DAY: u64 = 24 * 60 * 60;
 
 #[derive(Default)]
@@ -144,5 +102,47 @@ impl WaveHistory {
             result
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn filters_versions_and_credited_artists_except_manual_selections() {
+        let mut rules = PlaybackRules::default();
+        let track = |title: &str, version: &str| crate::api::parse_track(&json!({
+            "id":1,"title":title,"version":version,"artists":[{"id":8,"name":"А"},{"id":9,"name":"Б"}]
+        })).unwrap();
+        let original = track("Live Forever", "");
+        assert!(rules.allows(&original, true));
+        for version in ["Sped Up", "Slowed + Reverb", "Club Remix", "Live at Wembley"] {
+            assert!(!rules.allows(&track("Song", version), true));
+        }
+        assert!(!rules.allows(&track("Song (DJ Remix)", ""), true));
+        rules.skip_live = false;
+        assert!(rules.allows(&track("Song — Live", ""), true));
+        rules.blocked.insert("9".into(), "Б".into());
+        assert!(!rules.allows(&original, false));
+        rules.block_features = false;
+        assert!(rules.allows(&original, false));
+        rules.blocked.insert("8".into(), "А".into());
+        let mut requested = original;
+        requested.user_requested = true;
+        assert!(rules.allows(&requested, true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn daily_window_survives_restart_and_is_scoped_to_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = 90000;
+        WaveHistory::load(dir.path(), "alice", start).record("42", start).unwrap();
+        let restored = WaveHistory::load(dir.path(), "alice", start + 20);
+        assert!(restored.contains("42", start + DAY - 1));
+        assert!(!restored.contains("42", start + DAY));
+        assert!(!WaveHistory::load(dir.path(), "bob", start + 20).contains("42", start + 20));
     }
 }
