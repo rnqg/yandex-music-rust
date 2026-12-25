@@ -109,6 +109,20 @@ pub struct Buf {
 }
 
 impl Buf {
+    pub(crate) fn local(path: &std::path::Path) -> io::Result<Arc<Self>> {
+        let file = File::open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Недоступный файл"));
+        }
+        let len = meta.len();
+        Ok(Arc::new(Self {
+            state: Mutex::new(State { len: Some(len), done: true, ..Default::default() }),
+            finished: OnceLock::from(Storage::Disk { file, len }),
+            ..Default::default()
+        }))
+    }
+
     /// Качает ответ в фоне. Если буфер больше никому не нужен (трек пропустили), загрузка
     /// останавливается.
     pub fn download(mut resp: reqwest::blocking::Response, probe_until: Option<Instant>) -> io::Result<Arc<Buf>> {

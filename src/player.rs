@@ -121,6 +121,7 @@ pub enum Cmd {
     Prev,
     Seek(f32),
     Volume(f32),
+    Speed(f32),
     LikeTrack(Track),
     Dislike,
     Wave(Source),
@@ -587,6 +588,15 @@ fn open_output() -> Result<(OutputStream, rodio::OutputStreamHandle), rodio::Str
     OutputStream::try_default()
 }
 
+fn load_media(api: Option<&Api>, t: &Track, enabled: bool, budget: Duration) -> Res<Audio> {
+    if let Some(path) = &t.local {
+        let buf = Buf::local(path).map_err(|e| format!("Файл недоступен: {e}"))?;
+        let dec = Decoder::new(buf.reader()).map_err(|e| format!("Не удалось открыть запись: {e}"))?;
+        return Ok((buf, dec));
+    }
+    load_track(api.ok_or("Для этого трека нужен вход")?, t, enabled, budget)
+}
+
 fn load_track(api: &Api, t: &Track, enabled: bool, budget: Duration) -> Res<Audio> {
     crate::anticensor::resolve(&t.id, enabled && crate::api::allow_explicit(), budget, || load_original(api, t))
 }
@@ -674,6 +684,7 @@ struct Engine {
     eq: Arc<EqParams>,
     audio: Option<(PlaybackOutput, Sink)>,
     fade: crate::crossfade::Control,
+    speed: f32,
     crossfade_seconds: u8,
     song_tempo: Option<crate::crossfade::tempo::Tempo>,
     song_cue: f32,
@@ -770,6 +781,7 @@ impl Engine {
             eq,
             audio: None,
             fade: Default::default(),
+            speed: 1.0,
             crossfade_seconds: 0,
             song_tempo: None,
             song_cue: 0.0,
@@ -886,7 +898,7 @@ impl Engine {
         }
         match self.sink() {
             Some(s) => {
-                let output = (s.get_pos().as_secs_f32()-self.health.gap()).max(0.0);
+                let output = (s.get_pos().as_secs_f32()-self.health.gap()).max(0.0) * if self.health.speed > 0.0 { self.health.speed } else { 1.0 };
                 self.song_cue + self.song_tempo.map_or(output, |tempo| tempo.media_time(output))
             }
             None => self.held_pos.unwrap_or(0.0),
@@ -953,7 +965,7 @@ impl Engine {
         sink.pause();
         sink.set_volume(self.volume * self.volume);
         self.fade = Default::default();
-        sink.append(Eq::new(output::Buffered::new(decoder,&mut self.health), self.eq.clone(), self.fade.clone()));
+        sink.append(Eq::new(output::Buffered::new(decoder,&mut self.health,self.speed), self.eq.clone(), self.fade.clone()));
         *current = sink;
         if !self.paused {
             current.play();
@@ -1117,6 +1129,7 @@ impl Engine {
 
     /// Трек стал текущим: новое прослушивание. Время слушания идёт, только когда трек звучит.
     fn begin_listen(&mut self, track: &Track, repeated: bool) {
+        if track.local.is_some() { self.listen = None; return; }
         let ctx = self.play_context();
         let radio = ctx.context == "radio";
         let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
@@ -1372,7 +1385,7 @@ impl Engine {
             (self.notify)();
             return;
         }
-        if self.crossfade_seconds > 0 && self.loaded && !self.paused && self.repeat != Repeat::One && self.overlap.is_none() {
+        if self.speed == 1.0 && self.crossfade_seconds > 0 && self.loaded && !self.paused && self.repeat != Repeat::One && self.overlap.is_none() {
             self.plan_ahead();
             self.begin_overlap();
         }
@@ -1391,7 +1404,7 @@ impl Engine {
         let Some(buf) = self.current_buf.clone() else { return false };
         let Ok(src) = Decoder::new(buf.reader()) else { return false };
         self.fade = Default::default();
-        let src = Eq::new(output::Buffered::new(src,&mut self.health), self.eq.clone(), self.fade.clone());
+        let src = Eq::new(output::Buffered::new(src,&mut self.health,self.speed), self.eq.clone(), self.fade.clone());
         self.song_cue = 0.0; self.song_tempo = None;
         if let Some(sink) = self.sink() {
             sink.append(src);
@@ -1501,7 +1514,8 @@ impl Engine {
     fn cmd(&mut self, c: Cmd) {
         match c {
             Cmd::Login { token, account } => {
-                self.reset_account();
+                let offline = self.api.is_none() && self.current.as_ref().is_some_and(|t|t.local.is_some());
+                if offline { self.account_generation += 1; } else { self.reset_account(); }
                 let api = Api::new(&token);
                 self.api = Some(api.clone());
                 self.uid = account.uid.clone();
@@ -1514,8 +1528,10 @@ impl Engine {
                     s.has_plus = account.has_plus;
                     s.error = None;
                 }
-                self.feedback("radioStarted", None, None);
-                self.fetch_batch();
+                if !offline {
+                    self.feedback("radioStarted", None, None);
+                    self.fetch_batch();
+                }
                 let tx = self.tx.clone();
                 let session = self.account_generation;
                 thread::spawn(move || {
@@ -1556,6 +1572,15 @@ impl Engine {
                 }
                 self.seek_track(sec);
             }
+            Cmd::Speed(speed) => {
+                if ![0.75,1.0,1.25,1.5,2.0].contains(&speed) || speed == self.speed { return; }
+                let pos = self.pos();
+                self.cancel_overlap();
+                self.mix_probe = None;
+                self.horizon = None;
+                self.speed = speed;
+                if self.loaded { self.seek_track(pos); }
+            }
             Cmd::Volume(v) => {
                 self.volume = v.clamp(0.0, 1.0);
                 let gain = self.volume * self.volume;
@@ -1570,8 +1595,9 @@ impl Engine {
                     sink.set_volume(level);
                 }
             }
-            Cmd::LikeTrack(t) => self.toggle_like(t),
+            Cmd::LikeTrack(t) => if t.local.is_none() { self.toggle_like(t) },
             Cmd::Dislike => {
+                if self.current.as_ref().is_some_and(|t|t.local.is_some()) { return; }
                 if let (Some(api), Some(t)) = (self.api.clone(), self.current.as_ref()) {
                     let id = t.full_id();
                     let uid = self.uid.clone();
@@ -2283,7 +2309,7 @@ impl Engine {
                         let mut state = self.sh();
                         state.audio = audio;
                         state.loading = false;
-                        if replacement && self.media_seconds > 0.0 { state.duration = self.media_seconds; }
+                        if (replacement || t.local.is_some()) && self.media_seconds > 0.0 { state.duration = self.media_seconds; }
                     }
                     let elapsed = self.sink().map_or(0.0, |sink| sink.get_pos().as_secs_f32());
                     if let Some(listen) = &mut self.listen {
@@ -2318,7 +2344,9 @@ impl Engine {
     }
 
     fn download_current(&mut self, resume: Option<f32>) {
-        let (Some(api), Some(t)) = (self.api.clone(), self.current.clone()) else { return };
+        let Some(t) = self.current.clone() else { return };
+        let api = self.api.clone();
+        if api.is_none() && t.local.is_none() { return; }
         let gen = self.gen;
         let enabled = self.anticensor;
         let tx = self.tx.clone();
@@ -2328,7 +2356,12 @@ impl Engine {
             if ticket.strong_count()==0 {return;}
             let mut cue = 0.0;
             let res = if let Some(pos) = resume {
-                load_original(&api, &t).and_then(|(buf, mut decoder)| {
+                let result = match (&t.local, &api) {
+                    (Some(_), _) => load_media(None, &t, false, Duration::ZERO),
+                    (_, Some(a)) => load_original(a, &t),
+                    _ => Err("Для этого трека нужен вход".into()),
+                };
+                result.and_then(|(buf, mut decoder)| {
                     if pos > 0.0 {
                         let end = decoder.total_duration().map_or(pos, |d| (d.as_secs_f32() - 0.05).max(0.0));
                         cue = pos.min(end);
@@ -2340,7 +2373,7 @@ impl Engine {
                     Ok((buf, decoder))
                 })
             } else {
-                load_track(&api, &t, enabled, Duration::from_secs(2))
+                load_media(api.as_ref(), &t, enabled, Duration::from_secs(2))
             };
             if ticket.strong_count()>0 {let _ = tx.send(Msg::Audio { gen, res, cue });}
         });
@@ -2373,7 +2406,7 @@ impl Engine {
     }
 
     fn plan_ahead(&mut self){
-        let allowed = crate::crossfade::models::ready() && self.crossfade_seconds > 0
+        let allowed = self.speed == 1.0 && crate::crossfade::models::ready() && self.crossfade_seconds > 0
             && self.repeat != Repeat::One
             && (self.shuffle || !matches!(self.source, Source::List { kind: ListKind::Album, .. }))
             && self.can_plan_pair();
@@ -2405,12 +2438,13 @@ impl Engine {
         if !buffer.complete() || *id!=self.queue[0].id || self.mix_probe.is_some() || self.overlap.is_some(){return;}
         if self.horizon_retry.as_ref().is_some_and(|(id,at,n)|*id==self.queue[1].id && (*n>=2 || Instant::now()<*at)){return;}
         let track=self.queue[1].clone();
-        let Some(api)=self.api.clone() else{return;};
+        let api = self.api.clone();
+        if api.is_none() && track.local.is_none() { return; }
         let (send,audio)=mpsc::channel();
         let enabled=self.anticensor;
         self.horizon=Some(Horizon{next:id.clone(),after:track.id.clone(),revision:self.prefetch_revision,audio,loaded:None,following:Default::default()});
         crate::net::background(move||{
-            let _=send.send(load_track(&api,&track,enabled,Duration::from_secs(4)));
+            let _=send.send(load_media(api.as_ref(), &track, enabled, Duration::from_secs(4)));
         });
     }
 
@@ -2524,13 +2558,14 @@ impl Engine {
         if have || self.prefetching.is_some() {
             return;
         }
-        let Some(api) = self.api.clone() else { return };
+        let api = self.api.clone();
+        if api.is_none() && next.local.is_none() { return; }
         self.prefetching = Some(next.id.clone());
         let enabled = self.anticensor;
         let revision = self.prefetch_revision;
         let tx = self.tx.clone();
         crate::net::background(move || {
-            let res = load_track(&api, &next, enabled, Duration::from_secs(4));
+            let res = load_media(api.as_ref(), &next, enabled, Duration::from_secs(4));
             let _ = tx.send(Msg::Prefetch { id: next.id, revision, res });
         });
     }
@@ -2550,7 +2585,7 @@ impl Engine {
             return;
         }
         self.fade = Default::default();
-        let src = Eq::new(output::Buffered::new(src,&mut self.health), self.eq.clone(), self.fade.clone());
+        let src = Eq::new(output::Buffered::new(src,&mut self.health,self.speed), self.eq.clone(), self.fade.clone());
         let vol = self.volume * self.volume;
         let paused = self.paused;
         if let Some((output,current)) = &mut self.audio {
@@ -2576,7 +2611,7 @@ impl Engine {
             let mut state = self.sh();
             state.audio = audio;
             state.loading = false;
-            state.duration = if replacement && self.media_seconds > 0.0 { self.media_seconds } else { t.duration_ms as f32 / 1000.0 };
+            state.duration = if (replacement || t.local.is_some()) && self.media_seconds > 0.0 { self.media_seconds } else { t.duration_ms as f32 / 1000.0 };
         }
         if let Some(l) = self.listen.as_mut().filter(|_| !paused) {
             l.go();
@@ -3212,6 +3247,44 @@ mod tests {
             e.cmd(Cmd::Next);
         }
         assert!(e.appended.is_empty());
+    }
+
+    #[test]
+    fn offline_file_starts_seeks_and_changes_speed_without_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tone.wav");
+        let mut audio = b"RIFF".to_vec();
+        audio.extend(192036u32.to_le_bytes());
+        audio.extend(b"WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00");
+        audio.extend(48000u32.to_le_bytes());
+        audio.extend(96000u32.to_le_bytes());
+        audio.extend(b"\x02\x00\x10\x00data");
+        audio.extend(192000u32.to_le_bytes());
+        audio.resize(192044, 0);
+        std::fs::write(&path, audio).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut e = Engine::new(tx, Default::default(), Default::default(), Arc::new(|| {}), Default::default());
+        attach_mixer(&mut e);
+        let mut t = test_song(1);
+        t.local = Some(Arc::new(path));
+        e.cmd(Cmd::PlayList {
+            source: Source::List { kind: ListKind::Tracks, id: "local".into(), title: "Local".into() },
+            tracks: vec![t].into(), start: 0, selected: true, after: After::Loop,
+        });
+        for _ in 0..4 {
+            e.handle(rx.recv_timeout(Duration::from_secs(5)).unwrap());
+            if e.loaded {break}
+        }
+        assert!(e.loaded && e.api.is_none() && e.listen.is_none());
+        assert!((e.sh().duration-2.0).abs()<0.001);
+        e.seek_track(0.8);
+        e.cmd(Cmd::Speed(1.25));
+        assert!((e.pos()-0.8).abs()<0.15);
+        assert_eq!(e.health.speed,1.25);
+        e.cmd(Cmd::Speed(f32::NAN));
+        assert_eq!(e.speed,1.25);
+        e.cmd(Cmd::Speed(1.0));
+        assert_eq!(e.health.speed,1.0);
     }
 
     fn test_engine() -> Engine {

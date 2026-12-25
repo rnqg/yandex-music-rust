@@ -2,6 +2,7 @@
 
 import { Theme } from "theme.slint";
 import { Icons, Icon, IconButton, CircleButton, PillButton, Cover, Shimmer, Fade } from "widgets.slint";
+import { Library } from "library.slint";
 import { Navbar } from "navbar.slint";
 import { QuickActions } from "quick-actions.slint";
 import { PlayerBar, MiniPlayer } from "playerbar.slint";
@@ -84,7 +85,7 @@ export component AppWindow inherits Window {
     background: Theme.background-color-primary-enabled-basic;
 
     property <bool> new-vibe: App.page == Page.wave;
-    out property <bool> can-show-star-prompt: App.project-repository != "" && App.update-version == "" && App.toast == ""
+    out property <bool> can-show-star-prompt: !App.library-open && App.project-repository != "" && App.update-version == "" && App.toast == ""
         && !App.logged-out && !App.mini && !App.fullscreen && !App.quick-open && !App.cover-open
         && !App.menu-open && !App.account-open && !App.eq-open && !App.about-open
         && !App.wave-rooms-open && !App.wave-fact-open && !App.concert-picker-open;
@@ -332,6 +333,7 @@ export component AppWindow inherits Window {
     }
 
     // Уведомление, как BaseNotification: полупрозрачная плашка, обложка 40 и текст.
+    if App.library-open && !App.mini: Library { }
     if App.toast != "": Rectangle {
         property <length> cover-w: App.toast-has-cover ? 40px + 8px : 0px;
         property <float> k: App.motion ? 0 : 1;

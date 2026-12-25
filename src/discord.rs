@@ -268,7 +268,7 @@ impl Discord {
             let Some(c) = conn.as_mut() else { continue };
 
             let s = player.state();
-            let want = if s.status == Status::Ready && s.playing && !s.loading { s.track } else { None };
+            let want = if s.status == Status::Ready && s.playing && !s.loading { s.track.filter(|t| t.local.is_none()) } else { None };
             let res = match want {
                 Some(t) => {
                     let start = now_ms() - (s.position * 1000.0) as i64;

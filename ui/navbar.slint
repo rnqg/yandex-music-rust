@@ -9,12 +9,13 @@ component NavLink inherits Rectangle {
     in property <image> icon-selected;
     in property <string> text;
     in property <Page> page;
-    property <bool> selected: App.page == page;
+    in property <bool> downloads;
+    property <bool> selected: downloads ? App.library-open : App.page == page;
     accessible-role: button;
     accessible-label: root.text;
     accessible-enabled: !App.logged-out && !App.mini && !App.fullscreen;
     accessible-action-default => {
-        if !App.logged-out && !App.mini && !App.fullscreen { App.navigate(page); }
+        if !App.logged-out && !App.mini && !App.fullscreen { if root.downloads { App.library(0); } else { App.navigate(page); } }
     }
     height: 48px;
     border-radius: App.macos ? 24px : Theme.radius-size-l;
@@ -36,7 +37,7 @@ component NavLink inherits Rectangle {
     }
     ta := TouchArea {
         mouse-cursor: MouseCursor.pointer;
-        clicked => { App.navigate(page); }
+        clicked => { if root.downloads { App.library(0); } else { App.navigate(page); } }
     }
 }
 
@@ -151,11 +152,12 @@ export component Navbar inherits TouchArea {
         NavLink { icon: Icons.nav-concerts; icon-selected: Icons.nav-concerts-selected; text: T.t("Концерты"); page: Page.concerts; }
         NavLink { icon: Icons.nav-nonmusic; icon-selected: Icons.nav-nonmusic-selected; text: T.t("Книги и подкасты"); page: Page.nonmusic; }
         NavLink { icon: Icons.nav-collection; icon-selected: Icons.nav-collection-selected; text: T.t("Коллекция"); page: Page.collection; }
+        NavLink { icon: Icons.download-small; icon-selected: Icons.download-small; text: T.t("Скачанное"); downloads: true; }
     }
 
     pins := Flickable {
         x: 0;
-        y: 76px + 6 * 48px + 5 * 4px + 24px;
+        y: 76px + 7 * 48px + 6 * 4px + 24px;
         width: parent.width;
         height: parent.height - self.y - 72px;
         content-height: App.pins.length * 56px;

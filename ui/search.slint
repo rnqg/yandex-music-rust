@@ -1,7 +1,7 @@
 // Поиск: вкладки «Популярное» и «История», результаты по типам.
 
 import { Theme } from "theme.slint";
-import { Icons, Icon, Cover, Shimmer, NavArrows, Field } from "widgets.slint";
+import { Icons, Icon, Cover, Shimmer, NavArrows, Field, PillButton } from "widgets.slint";
 import { T, App, ChartRow } from "state.slint";
 import { TrackRow, BlockHeader, Tab, ChartLine } from "rows.slint";
 import { Shelf, CarouselArrow } from "shelf.slint";
@@ -117,7 +117,7 @@ component SearchSuggestions inherits Rectangle {
 export component SearchPage inherits Rectangle {
     property <length> pad: App.macos ? 24px : 25px;
     property <bool> typing: App.search-text != "";
-    property <bool> show-suggest: App.macos && !typing && App.search-suggest.length > 0;
+    property <bool> show-suggest: !typing && App.search-suggest.length > 0;
     property <length> header-h: typing ? 92px : show-suggest ? 252px : 172px;
     property <length> col-w: (self.width - 2 * pad - 24px) / 2;
 
@@ -232,10 +232,16 @@ export component SearchPage inherits Rectangle {
             y: 29px;
         }
 
+        if App.search-text != "": HorizontalLayout {
+            x: parent.width - pad - 194px; y: 24px;
+            width: 194px; height: 42px; spacing: 6px;
+            PillButton {text: T.t("Волна"); clicked => { App.library(2); }}
+            PillButton {text: T.t("Клипы"); clicked => { App.library(1); }}
+        }
         field-box := Rectangle {
             x: pad + (App.macos ? 0px : 79px);
             y: 24px;
-            width: parent.width - self.x - pad;
+            width: parent.width - self.x - pad - (App.search-text != "" ? 202px : 0px);
             height: 42px;
             border-radius: 21px;
             background: App.macos ? Theme.controls-color-secondary-default-enabled : Theme.background-color-primary-enabled-content;

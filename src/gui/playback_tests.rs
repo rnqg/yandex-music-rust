@@ -195,3 +195,34 @@ fn windows_wave_renders_continuously_and_accepts_native_mouse_clicks() {
     visual.show(&ui, false, true, None, 1.0);
     assert_eq!(ui.global::<App>().get_wave_frame().size().width, 0);
 }
+
+#[test]
+fn offline_library_accepts_clicks_above_login_on_desktop() {
+    i_slint_backend_testing::init_no_event_loop();
+    for (mac,win) in [(true,false),(false,true),(false,false)] {
+        let ui=AppWindow::new().unwrap();
+        let app=ui.global::<App>();
+        app.set_macos(mac);
+        app.set_windows(win);
+        app.set_motion(false);
+        app.set_logged_out(true);
+        app.set_library_open(true);
+        app.set_library_tab(0);
+        app.set_library_rows(ModelRc::from(Rc::new(VecModel::from(vec![SharedString::from("A.wav"),SharedString::from("B.wav")]))));
+        let clicked=Rc::new(Cell::new(-1));
+        let result=clicked.clone();
+        app.on_library_pick(move |i,_| result.set(i));
+        ui.window().set_size(slint::LogicalSize::new(960.0,640.0));
+        ui.show().unwrap();
+        i_slint_backend_testing::mock_elapsed_time(Duration::from_secs(1));
+        slint::platform::update_timers_and_animations();
+        for i in 0..2 {
+            let position=slint::LogicalPosition::new(245.0,218.0+i as f32*48.0);
+            ui.window().dispatch_event(WindowEvent::PointerMoved{position});
+            ui.window().dispatch_event(WindowEvent::PointerPressed{position,button:PointerEventButton::Left});
+            ui.window().dispatch_event(WindowEvent::PointerReleased{position,button:PointerEventButton::Left});
+            assert_eq!(clicked.get(),i,"mac={mac} windows={win}");
+        }
+        ui.hide().unwrap();
+    }
+}

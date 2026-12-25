@@ -21,11 +21,16 @@ pub const SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
 /// Заголовок клиента для старых методов (стрим, лайки, очередь).
 pub const ANDROID_CLIENT: &str = "YandexMusicAndroid/24023621";
 /// Версия десктопного клиента, если официальное приложение не установлено.
-const DESKTOP_VERSION_FALLBACK: &str = "5.126.1";
+const DESKTOP_VERSION_FALLBACK: &str = "5.133.2";
 
 /// Заголовок десктопного клиента для лендингов и блоков. Версия берётся из установленного
 /// официального приложения, чтобы не устаревать вместе с ним.
 pub fn desktop_client() -> &'static str {
+    fn number(v:&str)->Option<[u32;3]> {
+        let mut parts=v.split('.');
+        let value=[parts.next()?.parse().ok()?,parts.next()?.parse().ok()?,parts.next()?.parse().ok()?];
+        parts.next().is_none().then_some(value)
+    }
     static CLIENT: OnceLock<String> = OnceLock::new();
     CLIENT.get_or_init(|| {
         let version = crate::assets::Asar::open()
@@ -33,6 +38,7 @@ pub fn desktop_client() -> &'static str {
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|v| v.get("version")?.as_str().map(String::from))
             .filter(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
+            .filter(|v| number(v) >= number(DESKTOP_VERSION_FALLBACK))
             .unwrap_or_else(|| DESKTOP_VERSION_FALLBACK.to_string());
         format!("YandexMusicDesktopAppWindows/{version}")
     })

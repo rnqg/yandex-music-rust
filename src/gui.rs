@@ -2,6 +2,7 @@
 
 slint::include_modules!();
 
+mod library;
 mod history_ui;
 mod landing_ui;
 mod multivibe;
@@ -136,6 +137,7 @@ struct State {
     /// Анимация пятна: таймер есть, только пока волна играет на экране.
     trailer: Option<Trailer>,
     downloading: bool,
+    library: library::State,
 }
 
 /// Трейлер: треки звучат по 12,5 с с середины, потом следующий.
@@ -301,6 +303,7 @@ impl Ctx {
             let st = self.st.borrow();
             (st.started, st.cfg.volume)
         };
+        app.set_local_track(s.track.as_ref().is_some_and(|t|t.local.is_some()));
         app.set_has_track(started && s.track.is_some());
         app.set_playing(s.playing);
         app.set_loading(s.loading);
@@ -401,11 +404,17 @@ impl Ctx {
             }
             return;
         };
-        if visible && app.get_page() == Page::Wave && !app.get_mini() && !app.get_fullscreen() {
+        if t.local.is_none() && visible && app.get_page() == Page::Wave && !app.get_mini() && !app.get_fullscreen() {
             if cfg!(target_os = "macos") || (cfg!(windows) && app.get_motion()) {
                 self.load_wave_artwork(&t);
             }
-            if cfg!(target_os = "macos") { self.load_wave_words(&t, &s.source); }
+            if cfg!(any(target_os = "macos",windows)) { self.load_wave_words(&t, &s.source); }
+        } else if t.local.is_some() {
+            if self.st.borrow_mut().wave_words_for.take().is_some() { app.set_wave_message(WaveMessage::default()); }
+            if self.st.borrow_mut().wave_art_track.take().is_some() {
+                app.set_wave_artwork(Image::default());
+                app.set_wave_artwork_is_artist(false);
+            }
         }
         app.set_liked(self.player.is_liked(&t.id));
         let changed = self.st.borrow().track_id.as_deref() != Some(t.id.as_str());
@@ -422,7 +431,7 @@ impl Ctx {
             app.set_artists_longest(longest.into());
             app.set_track_version(t.version.clone().into());
             app.set_track_explicit(t.explicit);
-            app.set_has_lyrics(crate::anticensor::has_lyrics(&t));
+            app.set_has_lyrics(t.local.is_none() && crate::anticensor::has_lyrics(&t));
             if let Some(c) = t.color {
                 app.set_tint(player_tint(c));
                 app.set_accent(rgb(c));
@@ -2176,6 +2185,7 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             vibe_key: None,
             trailer: None,
             downloading: false,
+            library: Default::default(),
         }),
     });
     CTX.with(|c| *c.borrow_mut() = Some(ctx.clone()));
@@ -3051,6 +3061,8 @@ impl Ctx {
             return;
         }
         if self.ui().global::<App>().get_quick_open() { self.quick_toggle(); }
+        self.library_open(-1);
+        self.st.borrow().library.cancel.store(true, Ordering::Release);
         self.player.send(Cmd::Logout);
         {
             let mut st = self.st.borrow_mut();
@@ -3198,9 +3210,7 @@ impl Ctx {
         let ui = self.ui();
         let app = ui.global::<App>();
         let Some(net) = self.st.borrow().net.clone() else { return };
-        if app.get_macos() {
-            self.refresh_search_suggestions(&net);
-        }
+        self.refresh_search_suggestions(&net);
         match net.get("search-landing") {
             None => app.set_search_loading(true),
             Some(Err(e)) => {
@@ -3451,6 +3461,7 @@ impl Ctx {
     }
 
     fn open_menu_for(self: &Rc<Self>, t: Track, x: f32, y: f32, below: bool) {
+        if t.local.is_some() { self.library_open(0); return; }
         let ui = self.ui();
         let icons = ui.global::<Icons>();
         let liked = self.player.is_liked(&t.id);
@@ -3555,6 +3566,16 @@ impl Ctx {
     }
 
     fn setting(self: &Rc<Self>, id: &str) {
+        if id == "speed" {
+            let ui = self.ui();
+            let app = ui.global::<App>();
+            let speeds = [0.75, 1.0, 1.25, 1.5, 2.0];
+            let i = (app.get_speed_index() as usize + 1) % speeds.len();
+            self.player.send(Cmd::Speed(speeds[i]));
+            app.set_speed_index(i as i32);
+            app.set_rate_label(format!("{}×",speeds[i]).into());
+            return;
+        }
         if let Some(artist) = id.strip_prefix("unblock:") {
             self.change_rules(|r| { r.blocked.remove(artist); });
             return;
@@ -3756,6 +3777,10 @@ impl Ctx {
         }
         items.push(self.menu_entry("list-share", "Поделиться", icons.get_m_share(), true));
         if app.get_list_own() {
+            if let Some(public) = l.playlist.as_ref().and_then(|p| p.public) {
+                let (action, caption) = if public { ("make-private", "Сделать приватным") } else { ("make-public", "Сделать публичным") };
+                items.push(self.menu_entry(action, caption, icons.get_pencil(), false));
+            }
             items.push(self.menu_entry("list-rename", "Изменить название", icons.get_pencil(), false));
             let desc = if app.get_list_desc_raw().is_empty() { "Добавить описание" } else { "Изменить описание" };
             items.push(self.menu_entry("list-describe", desc, icons.get_edit(), false));
@@ -4027,6 +4052,20 @@ impl Ctx {
     }
 
     fn menu_action(self: &Rc<Self>, id: &str) {
+        if matches!(id, "make-public" | "make-private") {
+            let Some((uid, kind, _)) = self.own_playlist() else { return };
+            let Some(net) = self.st.borrow().net.clone() else { return };
+            let public = id == "make-public";
+            crate::net::interactive(move || {
+                let result = net.api.playlist_visibility(&uid, &kind, public);
+                Self::refresh_playlist(&net, &uid, &kind);
+                match result {
+                    Ok(()) => net.say(if public { "Плейлист открыт" } else { "Плейлист приватный" }),
+                    Err(e) => net.say(format!("Не удалось изменить доступ: {e}")),
+                }
+            });
+            return;
+        }
         if let Some(rest) = id.strip_prefix("artist-") {
             let Some((aid, name)) = self.current_artist() else { return };
             match rest {
@@ -4225,6 +4264,7 @@ impl Ctx {
         }
         let Some(t) = self.player.state().track else { return };
         let Some(net) = self.st.borrow().net.clone() else { return };
+        if t.local.is_some() { return; }
         let key = format!("lyrics:{}", t.id);
         match net.get_with_track(&key, Some(&t)) {
             None => app.set_lyrics_loading(true),
@@ -4586,6 +4626,7 @@ impl Ctx {
     }
 
     fn like(self: &Rc<Self>, t: Track) {
+        if t.local.is_some() { self.toast("Трек хранится на устройстве"); return; }
         #[cfg(any(windows, target_os = "macos"))]
         if !self.player.is_liked(&t.id) && self.st.borrow().track_id.as_deref() == Some(t.id.as_str()) {
             self.wave_visual.like();
@@ -4736,6 +4777,10 @@ impl Ctx {
         }
         let Some(net) = self.st.borrow().net.clone() else { return };
         self.st.borrow_mut().downloading = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.st.borrow_mut().library.cancel = cancel.clone();
+        self.ui().global::<App>().set_transfer_active(true);
+        self.ui().global::<App>().set_downloads_status(format!("0 / {}", tracks.len()).into());
         self.toast(format!("Скачиваем {}", tracks_word(tracks.len() as u64)));
         let api = net.api.clone();
         let dir = music_dir(&self.st.borrow().cfg).join(file_name(&folder));
@@ -4746,6 +4791,12 @@ impl Ctx {
             let total = tracks.len();
             let (mut ok, mut failed) = (0, 0);
             for (i, t) in tracks.iter().enumerate() {
+                if cancel.load(Ordering::Acquire) { break; }
+                if i % (total / 100).max(1) == 0 {
+                    let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
+                        c.ui().global::<App>().set_downloads_status(format!("{i} / {total} · ошибок {failed}").into());
+                    }));
+                }
                 let audio = playing.as_ref().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf.clone())
                     .or_else(|| player.current_audio().filter(|(id, _)| id == &t.id).map(|(_, buf)| buf));
                 let replacement=crate::anticensor::enabled() && (t.catalog_only || audio.as_ref().is_some_and(|b|b.replacement) || crate::anticensor::has_recording(&t.id));
@@ -4764,12 +4815,19 @@ impl Ctx {
                     net.say(format!("Скачано {ok} из {total}, ошибок {failed}"));
                 }
             }
-            net.say(if failed == 0 {
+            net.say(if cancel.load(Ordering::Acquire) { format!("Скачивание остановлено. Сохранено {ok} из {total}") } else if failed == 0 {
                 format!("Скачано {ok} из {total}: {}", dir.display())
             } else {
                 format!("Скачано {ok} из {total}, не удалось {failed}: {}", dir.display())
             });
-            let _ = slint::invoke_from_event_loop(|| with_ctx(|c| c.st.borrow_mut().downloading = false));
+            let _ = slint::invoke_from_event_loop(move || with_ctx(|c| {
+                c.st.borrow_mut().downloading = false;
+                let ui = c.ui();
+                let app = ui.global::<App>();
+                app.set_transfer_active(false);
+                app.set_downloads_status(format!("Сохранено {ok} из {total} · ошибок {failed}").into());
+                if app.get_library_open() && app.get_library_tab() == 0 { c.library_open(0); }
+            }));
         });
     }
 }
@@ -5097,6 +5155,7 @@ fn register_extra(app: &App) {
         })
     });
     app.on_menu_action(|id| with_ctx(|c| c.menu_action(&id)));
+    library::bind(app);
     app.on_login_start(|| with_ctx(|c| c.login_or_retry()));
     app.on_list_open_artist(|i| {
         with_ctx(|c| {

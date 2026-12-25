@@ -376,6 +376,21 @@ export component SettingsPage inherits Rectangle {
                 }
             }
             SettingItem {
+                title: T.t("Скорость воспроизведения") + " · " + App.rate-label;
+                desc: T.t("Без изменения тональности. AutoMix работает при 1×");
+                clicked => { App.setting("speed"); }
+            }
+            SettingItem {
+                title: T.t("Скачанное");
+                desc: App.downloads-status != "" ? App.downloads-status : T.t("Открыть файлы на устройстве");
+                clicked => { App.library(0); }
+            }
+            SettingItem {
+                title: T.t("Уточнить предпочтения");
+                desc: T.t("Выбрать жанры и артистов");
+                clicked => { App.library(3); }
+            }
+            SettingItem {
                 title: T.t("Папка для скачивания");
                 desc: App.download-dir;
                 clicked => { App.setting("download-dir"); }
@@ -706,6 +721,11 @@ export component LoginScreen inherits Rectangle {
                     text: App.login-retry ? T.t("Повторить") : T.t("Получить новый код");
                     clicked => { App.login-start(); }
                 }
+            }
+            Rectangle { height: 12px; }
+            HorizontalLayout {
+                alignment: start;
+                PillButton { text: T.t("Слушать скачанное"); clicked => { App.library(0); } }
             }
             if root.ready: Rectangle { height: 16px; }
             if root.ready: Text {

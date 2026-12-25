@@ -7,7 +7,7 @@
   <img src="docs/showcase/hero.gif" width="100%" alt="Яндекс Музыка Rust. Независимый плеер для Windows, macOS и Linux.">
 </picture>
 
-**[Версия 1.3.7](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.7)** · [Установка и вход](#установка-и-вход) · [Что нового](#что-нового-в-137) · [Исходники](https://github.com/rnqg/yandex-music-rust/tree/v1.3.7)
+**[Версия 1.4.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.0)** · [Установка и вход](#установка-и-вход) · [Что нового](#что-нового-в-137) · [Исходники](https://github.com/rnqg/yandex-music-rust/tree/v1.4.0)
 
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-windows-x64-portable.zip"><img src="docs/showcase/windows.svg" width="32%" alt="Скачать ZIP для Windows x64"></a>
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg"><img src="docs/showcase/macos.svg" width="32%" alt="Скачать DMG для Mac с Apple Silicon"></a>
@@ -22,6 +22,14 @@
 Независимый плеер для **Windows, macOS и Linux**. Сводит треки в такт, ищет оригинальные записи и тексты, позволяет настроить «Мою волну» под себя.
 
 [Автомикс](#автомикс) · [Анти-цензура](#анти-цензура) · [Моя волна](#моя-волна) · [Коллекция](#коллекция-и-очередь) · [Эквалайзер](#эквалайзер) · [Быстрые действия](#быстрые-действия)
+
+## Что нового в 1.4.0
+
+- **Скачанное** открывается даже на экране входа. Выберите папку, найдите трек и слушайте без сети. Очередь загрузок можно остановить после текущего файла.
+- Скорость от 0,75× до 2× с сохранением тональности. Нажмите на скорость в настройках или в «Скачанном». При возврате к 1× снова работает выбранный AutoMix.
+- В поиске доступны **Волна** и **Клипы**. Опишите музыку своими словами. Если сервис не предложит волну, можно выбрать волну по найденному треку. Клипы открываются в веб-плеере Яндекс Музыки.
+- В «Скачанном» откройте **Импорт**, вставьте до 200 строк вида «Исполнитель — Название», проверьте совпадения и создайте приватный плейлист.
+- В настройках можно уточнить музыкальные предпочтения, в меню своего плейлиста — изменить его видимость. Доступность онлайн-функций зависит от аккаунта и ответа Яндекса.
 
 ## Что нового в 1.3.7
 
@@ -200,10 +208,10 @@ chmod +x music-rust-linux-x86_64.AppImage
 
 ## Сборка из исходников
 
-Для повторения сборки [версии 1.3.7](https://github.com/rnqg/yandex-music-rust/tree/v1.3.7) используйте тег релиза. Нужен Rust 1.92 или новее. Точные зависимости и команды для трёх платформ есть в [сценарии сборки](https://github.com/rnqg/yandex-music-rust/blob/v1.3.7/.github/workflows/build.yml).
+Для повторения сборки [версии 1.4.0](https://github.com/rnqg/yandex-music-rust/tree/v1.4.0) используйте тег релиза. Нужен Rust 1.92 или новее. Точные зависимости и команды для трёх платформ есть в [сценарии сборки](https://github.com/rnqg/yandex-music-rust/blob/v1.4.0/.github/workflows/build.yml).
 
 ```sh
-git clone --branch v1.3.7 --depth 1 https://github.com/rnqg/yandex-music-rust.git
+git clone --branch v1.4.0 --depth 1 https://github.com/rnqg/yandex-music-rust.git
 cd yandex-music-rust
 ```
 

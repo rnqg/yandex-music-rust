@@ -7,7 +7,7 @@
   <img src="docs/showcase/hero.gif" width="100%" alt="Yandex Music Rust for Windows, macOS and Linux">
 </picture>
 
-**[Version 1.3.7](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.3.7)** · [Install and sign in](#install-and-sign-in) · [What's new](#whats-new-in-137) · [Source code](https://github.com/rnqg/yandex-music-rust/tree/v1.3.7)
+**[Version 1.4.0](https://github.com/rnqg/yandex-music-rust/releases/tag/v1.4.0)** · [Install and sign in](#install-and-sign-in) · [What's new](#whats-new-in-137) · [Source code](https://github.com/rnqg/yandex-music-rust/tree/v1.4.0)
 
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-windows-x64-portable.zip"><img src="docs/showcase/windows.svg" width="32%" alt="Download ZIP for Windows x64"></a>
 <a href="https://github.com/rnqg/yandex-music-rust/releases/latest/download/music-rust-macos-arm64.dmg"><img src="docs/showcase/macos.svg" width="32%" alt="Download DMG for Apple Silicon"></a>
@@ -22,6 +22,14 @@
 An independent Yandex Music desktop player for **Windows, macOS and Linux**. Mix songs on the beat, look for original recordings and lyrics, and tune My Wave recommendations.
 
 [AutoMix](#automix) · [Uncensored tracks](#uncensored-tracks) · [My Wave](#my-wave) · [Collection](#collection-and-queue) · [Equalizer](#equalizer) · [Quick actions](#quick-actions)
+
+## What's new in 1.4.0
+
+- Open **Downloads** from the sign-in screen, choose a folder, search local files and listen offline. Stop a download queue after the current track.
+- Cycle through 0.75× to 2× playback speeds in settings or Downloads while preserving pitch. Returning to 1× reactivates your selected AutoMix mode.
+- Use **Wave** or **Clips** in search. Describe the music you want, or choose a track-based station if the service returns no wave. Videos open in the Yandex Music web player.
+- Open **Import** in Downloads, paste up to 200 lines in “Artist — Title” format, review matches and create a private playlist.
+- Refine your music preferences in settings or change playlist visibility in a playlist you own. Online features depend on the account and service response.
 
 ## What's new in 1.3.7
 
@@ -200,10 +208,10 @@ The test measured all processes for each player using Mikhail Krug’s “Вла
 
 ## Build from source
 
-To reproduce [version 1.3.7](https://github.com/rnqg/yandex-music-rust/tree/v1.3.7), check out the release tag. You need Rust 1.92 or newer. The [build workflow](https://github.com/rnqg/yandex-music-rust/blob/v1.3.7/.github/workflows/build.yml) lists dependencies and commands for each platform.
+To reproduce [version 1.4.0](https://github.com/rnqg/yandex-music-rust/tree/v1.4.0), check out the release tag. You need Rust 1.92 or newer. The [build workflow](https://github.com/rnqg/yandex-music-rust/blob/v1.4.0/.github/workflows/build.yml) lists dependencies and commands for each platform.
 
 ```sh
-git clone --branch v1.3.7 --depth 1 https://github.com/rnqg/yandex-music-rust.git
+git clone --branch v1.4.0 --depth 1 https://github.com/rnqg/yandex-music-rust.git
 cd yandex-music-rust
 ```
 

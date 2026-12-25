@@ -51,6 +51,7 @@ struct PlaylistSlot {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Track {
+    pub local: Option<std::sync::Arc<std::path::PathBuf>>,
     pub queue_index: Option<usize>,
     pub revisiting: bool,
     /// Ревизия и серверная позиция строки, выбранной пользователем.
@@ -116,6 +117,7 @@ pub struct Album {
 
 #[derive(Clone, Debug)]
 pub struct Playlist {
+    pub public: Option<bool>,
     pub uid: String,
     pub kind: String,
     pub title: String,
@@ -482,6 +484,7 @@ pub(crate) fn parse_track(v: &Value) -> Option<Track> {
     let li = v.get("lyricsInfo");
     let flag = |k: &str| li.and_then(|l| l.get(k)).and_then(|x| x.as_bool()).unwrap_or(false);
     Some(Track {
+        local: None,
         playlist_slot: None,
         queue_index: None,
         revisiting: false,
@@ -560,6 +563,11 @@ pub(crate) fn parse_playlist(v: &Value) -> Option<Playlist> {
     }
     let owner = v.get("owner");
     Some(Playlist {
+        public: match v["visibility"].as_str() {
+            Some("public") => Some(true),
+            Some("private") => Some(false),
+            _ => v["isPublic"].as_bool(),
+        },
         uid: s(v.get("uid")).or_else(|| s(owner?.get("uid")))?,
         kind: s(v.get("kind"))?,
         title: str_of(v, "title"),
@@ -1562,6 +1570,37 @@ impl Api {
         })
     }
 
+    pub fn mixed_search(&self, text: &str, kind: &str) -> Res<Value> {
+        let request = self.desktop_req(Method::GET, "/search/instant/mixed")
+            .query(&[("text", text), ("type", kind), ("page","0"), ("page-size","40"), ("with-best-results","true")]);
+        self.send_raw(request)
+    }
+
+    pub fn clip_like(&self, uid: &str, id: &str, add: bool) -> Res<()> {
+        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) { return Err("Клип недоступен".into()); }
+        let path = format!("/users/{uid}/likes/clips");
+        let request = if add {
+            self.desktop_req(Method::POST,&format!("{path}/add")).query(&[("clip-id",id)])
+        } else {
+            self.desktop_req(Method::POST,&format!("{path}/{id}/remove"))
+        };
+        let (status,text) = self.send_text(request)?;
+        if !status.is_success() || serde_json::from_str::<Value>(&text).ok().is_some_and(|v| v.get("error").is_some()) {
+            return Err("Не удалось обновить коллекцию".into());
+        }
+        Ok(())
+    }
+
+    pub fn save_preferences(&self, genre: &str, liked: &[String], removed: &[String]) -> Res<()> {
+        let request = self.desktop_req(Method::POST, "/feed/wizard2-new/finish")
+            .json(&json!({"genre":genre,"likedArtists":liked,"unlikedArtists":removed}));
+        let (status, text) = self.send_text(request)?;
+        if !status.is_success() || serde_json::from_str::<Value>(&text).ok().is_some_and(|v| v.get("error").is_some()) {
+            return Err("Не удалось сохранить предпочтения".into());
+        }
+        Ok(())
+    }
+
     pub fn search_suggestions(&self) -> Res<Vec<String>> {
         let data = self.get_raw("/search/suggestions/q2v")?;
         Ok(data.get("items").and_then(Value::as_array).into_iter().flatten()
@@ -2045,6 +2084,18 @@ impl Api {
     pub fn playlists(&self, uid: &str) -> Res<Vec<Playlist>> {
         let v = self.get(&format!("/users/{uid}/playlists/list"), &[])?;
         Ok(v.as_array().map(|a| a.iter().filter_map(parse_playlist).collect()).unwrap_or_default())
+    }
+
+    pub fn playlist_visibility(&self, uid: &str, kind: &str, public: bool) -> Res<()> {
+        let target = if public { "public" } else { "private" };
+        let path = format!("/users/{uid}/playlists/{kind}");
+        let (status, _) = self.send_text(self.desktop_req(Method::POST, &format!("{path}/visibility")).query(&[("value", target)]))?;
+        if !status.is_success() { return Err(format!("HTTP {status}")); }
+        let saved = self.get_raw(&path)?;
+        if parse_playlist(&saved).and_then(|p| p.public) != Some(public) {
+            return Err("Сервер не подтвердил доступ к плейлисту".into());
+        }
+        Ok(())
     }
 
     pub fn create_playlist(&self, uid: &str, title: &str) -> Res<Playlist> {

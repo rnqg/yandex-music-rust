@@ -184,6 +184,24 @@ export global T {
 }
 
 export global App {
+    in property <int> speed-index: 1;
+    in property <string> rate-label: "1×";
+    in property <bool> clip-collection;
+    callback clip-like(int);
+    in property <bool> library-open;
+    in property <int> library-tab;
+    in-out property <string> library-query;
+    in property <string> library-message;
+    in property <[string]> library-rows;
+    in property <bool> library-busy;
+    in property <bool> library-next;
+    in property <bool> library-prev;
+    in property <string> downloads-status;
+    in property <bool> transfer-active;
+    in property <bool> local-track;
+    callback library(int);
+    callback library-pick(int, bool);
+    callback library-action(string);
     in-out property <Page> page: Page.wave;
     in property <bool> maximized;
     // Слой на всё окно на один кадр: Slint перерисовывает место, где элемент появился и исчез,

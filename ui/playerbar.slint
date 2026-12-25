@@ -246,7 +246,7 @@ export component PlayerBar inherits Rectangle {
                 height: 44px;
                 icon: App.liked ? Icons.liked : Icons.like;
                 label: T.t("Нравится");
-                enabled: on;
+                enabled: on && !App.local-track;
                 clicked => { App.like(); }
             }
 
