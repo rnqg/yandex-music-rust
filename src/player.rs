@@ -740,6 +740,7 @@ struct Engine {
     recoveries: u8,
     seek_revision: u64,
     tail_indices: VecDeque<usize>,
+    appended: VecDeque<Track>,
     horizon_retry: Option<(String,Instant,u8)>,
     retry_current: bool,
     was_playing: bool,
@@ -826,6 +827,7 @@ impl Engine {
             recoveries: 0,
             seek_revision: 0,
             tail_indices: Default::default(),
+            appended: Default::default(),
             horizon_retry: None,
             retry_current: false,
             was_playing: false,
@@ -1226,6 +1228,7 @@ impl Engine {
         self.flush_feedback();
         self.queue.clear();
         self.tail_indices=VecDeque::new();
+        self.appended = VecDeque::new();
         self.prefetch = None;
         self.prefetching = None;
         self.horizon=None;
@@ -1451,6 +1454,7 @@ impl Engine {
             }
             Msg::SeekReady{gen,revision,result}=>{
                 if gen!=self.gen || revision!=self.seek_revision || !self.loaded {return;}
+                if result.is_some() && self.overlap.is_some() { self.cancel_overlap(); }
                 if result.is_some_and(|(decoder,at)|self.apply_seek(decoder,at)) {
                     self.after_seek();
                 } else {self.error("Не удалось перемотать трек");}
@@ -1636,6 +1640,9 @@ impl Engine {
                 self.advance(End::Skip);
             }
             Cmd::Jump(i) => {
+                if i >= self.queue.len() && !self.blocked_list() && i < self.queue.len() + self.tail_indices.len() + self.appended.len() {
+                    self.fill_window(i + 1, false);
+                }
                 if i >= self.queue.len() {
                     return;
                 }
@@ -1680,9 +1687,10 @@ impl Engine {
                     if self.loaded {
                         self.prefetch_next();
                     }
-                } else {
-                    self.fill_window(usize::MAX,false);
+                } else if self.tail_indices.is_empty() && self.appended.is_empty() {
                     self.queue.push_back(track);
+                } else {
+                    self.appended.push_back(track);
                 }
             }
             Cmd::Rules(rules) => {
@@ -2115,7 +2123,13 @@ impl Engine {
         let Some(list)=&self.list else{return;};
         let explicit=crate::api::allow_explicit();
         while self.queue.len()<limit {
-            let Some(index)=self.tail_indices.pop_front() else{break;};
+            let Some(index) = self.tail_indices.pop_front() else {
+                let Some(item) = self.appended.pop_front() else { break };
+                if explicit || !item.explicit {
+                    self.queue.push_back(item);
+                }
+                continue;
+            };
             let t=&list.all[index];
             if !first && ((!explicit && t.explicit)||!self.rules.allows(t,false)){continue;}
             let mut item=t.clone();
@@ -3175,6 +3189,29 @@ mod tests {
         }
         assert_eq!(e.current.as_ref().unwrap().id,"351");
         assert_eq!(e.queue.len()+e.tail_indices.len(),9649);
+    }
+
+    #[test]
+    fn appending_to_a_large_playlist_keeps_the_window_bounded() {
+        let mut e = test_engine();
+        e.cmd(Cmd::PlayList {
+            source: Source::List { kind: ListKind::Album, id: "q".into(), title: String::new() },
+            tracks: (1..=512).map(test_song).collect(), start: 0, selected: true, after: After::Loop,
+        });
+        for id in [513, 514] {
+            e.cmd(Cmd::Enqueue { track: test_song(id), next: false });
+        }
+        e.cmd(Cmd::Shuffle(true));
+        e.cmd(Cmd::Shuffle(false));
+        assert!(e.queue.len() <= 128);
+        assert_eq!(e.appended.len(), 2);
+        e.cmd(Cmd::Jump(298));
+        for n in 300..=514 {
+            assert_eq!(e.current.as_ref().unwrap().id, n.to_string());
+            assert!(e.queue.len() <= 128);
+            e.cmd(Cmd::Next);
+        }
+        assert!(e.appended.is_empty());
     }
 
     fn test_engine() -> Engine {

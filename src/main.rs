@@ -62,6 +62,19 @@ fn main() -> Result<(), slint::PlatformError> {
         sys::wake_existing();
         return Ok(());
     }
+    let result = launch();
+    #[cfg(windows)]
+    if result.is_err() && after_update {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Err(e) = update::rollback(&exe) {
+                config::log(format!("Ошибка восстановления: {e}"));
+            }
+        }
+    }
+    result
+}
+
+fn launch() -> Result<(), slint::PlatformError> {
     let cfg = config::Config::load_settings();
     let backend = slint::BackendSelector::new().backend_name("winit".into());
     #[cfg(target_os = "linux")]
@@ -97,14 +110,8 @@ fn main() -> Result<(), slint::PlatformError> {
     sys::refresh_autostart();
     // Без трея на Linux спрятанное окно было бы не вернуть.
     let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--tray");
-    let result=gui::run(start_hidden,cfg);
-    #[cfg(windows)]
-    if result.is_err() && after_update {
-        if let Ok(exe)=std::env::current_exe(){
-            if let Err(e)=update::rollback(&exe){config::log(format!("Ошибка восстановления: {e}"));}
-        }
-    }
-    result
+    gui::run(start_hidden, cfg)
+
 }
 
 #[cfg(windows)]

@@ -82,7 +82,7 @@ mod keyring {
             Ok(ss) => ss,
             Err(e) => {
                 MISSING.store(true, Ordering::Relaxed);
-                log(format!("связка ключей недоступна, токен останется в config.json: {e}"));
+                log(format!("связка ключей недоступна, сеанс останется в памяти: {e}"));
                 return None;
             }
         };
@@ -126,12 +126,24 @@ mod keyring {
         Some(secret)
     }
 
-    pub fn remove(name: &str) {
-        let mut known = false;
-        cached(|m| known = m.remove(name).is_some());
-        if known {
-            with(|ss| ss.search_items(attributes(name))?.unlocked.iter().try_for_each(|i| i.delete()));
+    pub fn remove(name: &str, required: bool) -> bool {
+        let mut known = required;
+        cached(|m| known |= m.contains_key(name));
+        if !known {
+            return true;
         }
+        let removed = with(|ss| {
+            let items = ss.search_items(attributes(name))?;
+            for item in items.unlocked.iter().chain(&items.locked) {
+                item.ensure_unlocked()?;
+                item.delete()?;
+            }
+            Ok(())
+        }).is_some();
+        if removed {
+            cached(|m| { m.remove(name); });
+        }
+        removed
     }
 }
 
@@ -183,11 +195,14 @@ pub fn open(sealed: &str) -> Opened {
 }
 
 /// Секрет больше не нужен (вышли из аккаунта). DPAPI ничего не хранит, связку ключей чистим.
-pub fn forget(name: &str) {
+pub fn forget(name: &str, required: bool) -> bool {
     #[cfg(target_os = "linux")]
-    keyring::remove(name);
+    { keyring::remove(name, required) }
     #[cfg(windows)]
-    let _ = name;
+    {
+        let _ = (name, required);
+        true
+    }
 }
 
 #[cfg(all(test, windows))]

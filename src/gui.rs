@@ -3047,7 +3047,7 @@ impl Ctx {
     fn logout(self: &Rc<Self>) {
         let token = self.st.borrow().cfg.token.clone();
         if !self.st.borrow_mut().cfg.forget_login() {
-            self.toast("Не удалось удалить файл сеанса");
+            self.toast("Не удалось удалить данные входа. Повторите выход");
             return;
         }
         if self.ui().global::<App>().get_quick_open() { self.quick_toggle(); }

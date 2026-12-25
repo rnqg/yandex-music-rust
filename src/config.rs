@@ -378,8 +378,9 @@ impl Config {
         if crate::session_file::remove(&crate::session_file::directory()).is_err(){return false;}
         #[cfg(not(target_os="macos"))]
         {
-            crate::secret::forget("token");
-            crate::secret::forget("refresh");
+            let access = crate::secret::forget("token", self.token_sealed.is_some());
+            let refresh = crate::secret::forget("refresh", self.refresh_sealed.is_some());
+            if !access || !refresh { return false; }
         }
         *self=cleared;
         true
@@ -441,7 +442,31 @@ pub fn now_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn flushing_saves_latest_snapshot_for_each_file() {
+        let root = tempfile::tempdir().unwrap();
+        for n in 0..300u32 {
+            for name in ["history", "settings"] {
+                let file = root.path().join(name);
+                super::enqueue_write(file.clone(), move || std::fs::write(file, n.to_le_bytes()));
+            }
+        }
+        super::flush();
+        for name in ["history", "settings"] {
+            assert_eq!(std::fs::read(root.path().join(name)).unwrap(), 299u32.to_le_bytes());
+        }
+    }
+
     use super::Config;
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn legacy_token_never_goes_back_into_settings() {
+        let mut cfg: Config = serde_json::from_str(r#"{"token":"temporary-test-value"}"#).unwrap();
+        assert!(matches!(cfg.resolve_login(), super::LoginStorage::NeedsSealing));
+        assert_eq!(cfg.token.as_deref(), Some("temporary-test-value"));
+        assert!(!serde_json::to_string(&cfg).unwrap().contains("temporary-test-value"));
+    }
 
     #[test]
     fn star_prompt_runs_once_after_a_week_across_restarts() {

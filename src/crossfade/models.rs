@@ -549,6 +549,35 @@ fn estimate(model: &'static Model, magnitude: Vec<f32>, frames: usize) -> Result
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "runs the production Studio pipeline twice with local weights"]
+    fn local_studio_memory_check() {
+        set_enabled(true);
+        let started = std::time::Instant::now();
+        while !ready() && started.elapsed() < Duration::from_secs(180) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready() && hybrid_ready(), "{}", status());
+        assert!(sessions().lock().unwrap()[TRACKER.name].fallback.is_none());
+        for pass in 1..=2 {
+            let start = std::time::Instant::now();
+            let rendered = super::super::advanced::model_playback_check();
+            assert!(!rendered.is_empty());
+            drop(rendered);
+            println!("Studio pass {pass} finished in {:?}", start.elapsed());
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        set_enabled(false);
+        let unloading = std::time::Instant::now();
+        while !sessions().lock().unwrap().is_empty() {
+            assert!(unloading.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("Studio unloaded in {:?}", unloading.elapsed());
+        std::thread::sleep(Duration::from_secs(3));
+    }
+
     #[test]
     #[ignore = "downloads and runs the local models"]
     fn local_models_load_with_verified_weights_and_dynamic_audio_lengths() {

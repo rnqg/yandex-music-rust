@@ -148,6 +148,7 @@ pub struct Eq<S> {
     count: u32,
     fade: crate::crossfade::Envelope,
     frame_gain: f32,
+    pending_right: Option<f32>,
     peak_gain:f32,
     release:f32,
     mix_low: [f32; 8],
@@ -166,7 +167,7 @@ impl<S: Source<Item = f32>> Eq<S> {
         let upper_alpha = 1.0 - (-std::f32::consts::TAU * 2600.0 / inner.sample_rate().max(1) as f32).exp();
         let echo = Echo::new(inner.sample_rate(), inner.channels());
         let release=1.0-(-1.0/(0.18*inner.sample_rate().max(1) as f32)).exp();
-        let mut eq = Eq { peak_gain:1.0,release,inner, params, version: 0, on: false, preamp: 1.0, bands: Vec::with_capacity(10), state: Vec::new(), ch: 0, count: 0, fade, frame_gain: 1.0,
+        let mut eq = Eq { pending_right: None, peak_gain:1.0,release,inner, params, version: 0, on: false, preamp: 1.0, bands: Vec::with_capacity(10), state: Vec::new(), ch: 0, count: 0, fade, frame_gain: 1.0,
             mix_low: [0.0; 8], mix_alpha, mix_upper: [0.0; 8], upper_alpha, echo,
             #[cfg(any(windows, target_os = "macos"))]
             mono: 0.0,
@@ -208,10 +209,8 @@ impl<S: Source<Item = f32>> Eq<S> {
     }
 }
 
-impl<S: Source<Item = f32>> Iterator for Eq<S> {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
+impl<S: Source<Item = f32>> Eq<S> {
+    fn process(&mut self) -> Option<f32> {
         let x = self.inner.next()?;
         self.count += 1;
         if self.count >= 2048 && self.ch == 0 {
@@ -249,14 +248,35 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
             } else { self.echo.milliseconds = 0; }
         }
         y *= self.fade.headroom;
+        Some(y)
+    }
+}
+
+impl<S: Source<Item = f32>> Iterator for Eq<S> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if let Some(y) = self.pending_right.take() {
+            return Some(y);
+        }
+        let first = self.ch == 0;
+        let mut y = self.process()?;
+        let channels = self.state.len().max(1);
         if self.on {
-            if ch==0 {self.peak_gain+=(1.0-self.peak_gain)*self.release;}
-            if y.abs()*self.peak_gain>0.96 {self.peak_gain=0.92/y.abs();}
-            y*=self.peak_gain;
+            let right = if first && channels == 2 { self.process() } else { None };
+            let peak = y.abs().max(right.unwrap_or_default().abs());
+            if first {
+                self.peak_gain += (1.0 - self.peak_gain) * self.release;
+            }
+            if peak * self.peak_gain > 0.96 {
+                self.peak_gain = 0.92 / peak;
+            }
+            y *= self.peak_gain;
+            self.pending_right = right.map(|v| v * self.peak_gain);
         }
         #[cfg(any(windows, target_os = "macos"))]
         if self.params.spectrum.active.load(Ordering::Relaxed) {
-            self.mono += y;
+            self.mono += y + self.pending_right.unwrap_or_default();
             if self.ch == 0 {
                 self.params.spectrum.push(self.mono / channels as f32);
                 self.mono = 0.0;
@@ -270,7 +290,7 @@ impl<S: Source<Item = f32>> Iterator for Eq<S> {
 
 impl<S: Source<Item = f32>> Source for Eq<S> {
     fn current_frame_len(&self) -> Option<usize> {
-        self.inner.current_frame_len()
+        self.inner.current_frame_len().map(|n| n.saturating_add(usize::from(self.pending_right.is_some())))
     }
 
     fn channels(&self) -> u16 {
@@ -286,6 +306,8 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
     }
 
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.pending_right = None;
+        self.ch = 0;
         self.peak_gain=1.0;
         self.state.fill([[0.0; 4]; 10]);
         self.mix_low.fill(0.0);
@@ -301,6 +323,18 @@ impl<S: Source<Item = f32>> Source for Eq<S> {
 mod tests {
     use super::*;
     use rodio::buffer::SamplesBuffer;
+
+    #[test]
+    fn louder_right_channel_does_not_move_the_stereo_image() {
+        let params = Arc::new(EqParams::default());
+        params.set(true, 1.5, &[0.0; 10], &FREQS, &[1.0; 10]);
+        let source = SamplesBuffer::new(2, 48000, vec![0.25, 1.0, -0.5, -0.125]);
+        let output: Vec<_> = Eq::new(source, params, Default::default()).collect();
+        assert_eq!(output.len(), 4);
+        assert!(output[1] > 0.9 && output[1] < 0.96);
+        assert_eq!(output[0] * 4.0, output[1]);
+        assert_eq!(output[3] * 4.0, output[2]);
+    }
 
     #[test]
     fn boosted_tone_keeps_peak_margin_and_dynamics() {
