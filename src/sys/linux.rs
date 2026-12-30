@@ -1,5 +1,4 @@
 //! Linux: окно через winit, пути XDG, один экземпляр через unix-сокет, диалоги zenity/kdialog.
-//! Трея пока нет, поэтому закрытие окна закрывает приложение.
 
 use slint::winit_030::{winit, WinitWindowAccessor};
 use std::io::Read;
@@ -46,6 +45,23 @@ pub fn prepare(w: &slint::Window) {
 pub fn raise(w: &slint::Window) {
     w.set_minimized(false);
     w.with_winit_window(|w| w.focus_window());
+}
+
+/// Окно показано, а не спрятано в трей.
+pub fn is_shown(w: &slint::Window) -> bool {
+    w.is_visible()
+}
+
+pub fn is_minimized(w: &slint::Window) -> bool {
+    w.is_minimized()
+}
+
+/// На Wayland Slint при этом уничтожает окно, `show()` создаёт новое.
+pub fn hide(w: &slint::Window) {
+    match w.hide() {
+        Ok(()) => crate::tray::window_hidden(),
+        Err(e) => crate::config::log(format!("окно не спряталось: {e}")),
+    }
 }
 
 pub fn scale(w: &slint::Window) -> f32 {
@@ -189,8 +205,8 @@ pub fn autostart_enabled() -> bool {
     autostart_file().exists()
 }
 
-/// Запись в ~/.config/autostart. Без трея запускаемся с окном, а не скрытыми.
-pub fn set_autostart(on: bool) -> bool {
+/// Запись в ~/.config/autostart, `hidden` — запускаться сразу в трее.
+pub fn set_autostart(on: bool, hidden: bool) -> bool {
     let file = autostart_file();
     if !on {
         return std::fs::remove_file(&file).is_ok() || !file.exists();
@@ -198,13 +214,14 @@ pub fn set_autostart(on: bool) -> bool {
     // Из AppImage current_exe указывает внутрь временного монтирования, а сам файл
     // рантайм AppImage кладёт в $APPIMAGE.
     let Some(exe) = std::env::var_os("APPIMAGE").map(PathBuf::from).or_else(|| std::env::current_exe().ok()) else { return false };
-    let entry = format!("[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\"\nIcon={APP_ID}\n", env!("APP_NAME"), exe.display());
+    let arg = if hidden { " --tray" } else { "" };
+    let entry = format!("[Desktop Entry]\nType=Application\nName={}\nExec=\"{}\"{arg}\nIcon={APP_ID}\n", env!("APP_NAME"), exe.display());
     file.parent().is_some_and(|d| std::fs::create_dir_all(d).is_ok()) && std::fs::write(&file, entry).is_ok()
 }
 
-pub fn refresh_autostart() {
+pub fn refresh_autostart(hidden: bool) {
     if autostart_enabled() {
-        set_autostart(true);
+        set_autostart(true, hidden);
     }
 }
 

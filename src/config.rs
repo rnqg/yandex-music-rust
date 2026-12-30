@@ -27,7 +27,11 @@ pub struct Config {
     /// Unix-время, когда токен истечёт.
     pub token_expires: Option<u64>,
     pub volume: f32,
+    /// Значок в трее. Без него сворачивание в трей не работает.
+    pub tray: bool,
     pub close_to_tray: bool,
+    /// При запуске вместе с системой не показывать окно.
+    pub start_in_tray: bool,
     pub discord_enabled: bool,
     pub discord_app_id: String,
     /// system / light / dark
@@ -90,7 +94,10 @@ impl Default for Config {
             token_plain: None,
             token_expires: None,
             volume: 0.6,
+            tray: true,
             close_to_tray: false,
+            // На Windows автозапуск всегда был скрытым, на Linux — с окном.
+            start_in_tray: cfg!(windows),
             discord_enabled: true,
             discord_app_id: String::new(),
             theme: "system".into(),
@@ -702,7 +709,8 @@ mod tests {
     #[test]
     fn close_to_tray_requires_opt_in_and_survives_reload() {
         let mut cfg: Config = serde_json::from_str(r#"{"discord_enabled":false}"#).unwrap();
-        assert!(!cfg.close_to_tray);
+        assert!(cfg.tray && !cfg.close_to_tray);
+        assert_eq!(cfg.start_in_tray, cfg!(windows));
         cfg.close_to_tray = true;
         let restored: Config = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
         assert!(restored.close_to_tray);

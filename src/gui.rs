@@ -391,6 +391,18 @@ impl Ctx {
         ((css * self.ui().window().scale_factor()).round() as u32).clamp(1, 1000)
     }
 
+    /// Значок на Linux появляется не сразу, поэтому проверяем через секунду.
+    #[cfg(not(target_os = "macos"))]
+    fn warn_without_tray(self: &Rc<Self>) {
+        Timer::single_shot(Duration::from_secs(1), || {
+            with_ctx(|c| {
+                if c.ui().global::<App>().get_tray() && !crate::tray::ensure_icon() {
+                    c.toast("В системе нет панели с треем, значок не появится");
+                }
+            });
+        });
+    }
+
     fn toast(self: &Rc<Self>, msg: impl Into<String>) {
         let ui = self.ui();
         self.images.dismiss(ImageTarget::Notice);
@@ -646,7 +658,9 @@ impl Ctx {
         }
         #[cfg(windows)]
         return !window.is_minimized() && (!sys::created(window) || sys::is_shown(window));
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        return !window.is_minimized() && sys::is_shown(window);
+        #[cfg(target_os = "macos")]
         return !window.is_minimized()
             && window.with_winit_window(|native| native.is_visible()).flatten().unwrap_or(true);
     }
@@ -2137,13 +2151,16 @@ fn keep_on_screen(w: &slint::Window) {
     }
 }
 
-/// Показать окно: при запуске в трей оно ещё не создано, после закрытия в трей — спрятано.
+/// Показать окно: при запуске в трей оно ещё не создано или ни разу не показано, после закрытия
+/// в трей — спрятано.
 fn reveal(ui: &AppWindow) {
-    let first = !sys::created(ui.window());
+    let first = !sys::created(ui.window()) || !ui.window().is_visible();
     if let Err(e) = ui.show() {
         log(format!("окно не показалось: {e}"));
         return;
     }
+    #[cfg(target_os = "linux")]
+    crate::tray::window_shown();
     finish_reveal(ui.as_weak(), first, 0);
 }
 
@@ -2169,7 +2186,14 @@ fn finish_reveal(weak: slint::Weak<AppWindow>, first: bool, tries: u32) {
         apply_ui_scale(&ui);
         sys::prepare(ui.window());
         keep_on_screen(ui.window());
+        // На Wayland после трея окно создаётся заново и уже не развёрнуто.
+        #[cfg(target_os = "linux")]
+        if ui.global::<App>().get_maximized() {
+            ui.window().set_maximized(true);
+        }
     }
+    // На Wayland созданное заранее окно появляется только с первым кадром.
+    ui.window().request_redraw();
     sys::raise(ui.window());
 }
 
@@ -2700,7 +2724,9 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     );
     app.set_discord_on(cfg.discord_enabled);
     app.set_autostart(sys::autostart_enabled());
+    app.set_tray(cfg.tray);
     app.set_close_to_tray(cfg.close_to_tray);
+    app.set_start_in_tray(cfg.start_in_tray);
     show_update_settings(&app, &cfg);
     app.set_allow_explicit(cfg.allow_explicit);
     show_playback_rules(&app, &cfg.playback_rules);
@@ -2984,35 +3010,34 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
             ui.window().set_minimized(true);
         }
     });
-    #[cfg(windows)]
+    #[cfg(not(target_os = "macos"))]
     {
-        bind_windows_close(&ui, crate::tray::ensure_icon, |ui, action| match action {
+        let pl = places.clone();
+        bind_close(&ui, crate::tray::ensure_icon, move |ui, action| match action {
             CloseAction::Quit => quit(),
-            CloseAction::Hide => {
-                sys::hide(ui.window());
-                sys::trim_memory();
-            }
+            CloseAction::Hide => hide_to_tray(ui, &pl),
+            // Тайловые окружения Linux сворачивать не умеют: крестик бы ничего не делал.
+            CloseAction::Minimize if cfg!(target_os = "linux") => quit(),
             CloseAction::Minimize => ui.window().set_minimized(true),
         });
-        if let Some(hwnd) = install_tray(&ui, &player) {
+        #[cfg(windows)]
+        if let Some(hwnd) = install_tray(&ui, &player, &places) {
             ctx.media.replace(Some(crate::media::Session::new(hwnd, &player)));
         }
+        #[cfg(target_os = "linux")]
+        install_tray(&ui, &player, &places);
+        crate::tray::set_visible(app.get_tray());
     }
     #[cfg(not(windows))]
     {
+        #[cfg(target_os = "macos")]
         app.on_close(quit);
         let weak = ui.as_weak();
         sys::on_wake(move || {
             let _ = weak.upgrade_in_event_loop(|ui| reveal(&ui));
         });
         #[cfg(target_os = "linux")]
-        {
-            install_mpris(&ui, &player);
-            ui.window().on_close_requested(|| {
-                quit();
-                slint::CloseRequestResponse::HideWindow
-            });
-        }
+        install_mpris(&ui, &player);
     }
 
     #[cfg(target_os = "macos")]
@@ -3088,7 +3113,11 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
     });
 
     let tick = Timer::default();
-    tick.start(TimerMode::Repeated, Duration::from_millis(250), || with_ctx(|c| c.sync_player()));
+    tick.start(TimerMode::Repeated, Duration::from_millis(250), || {
+        with_ctx(|c| c.sync_player());
+        #[cfg(target_os = "linux")]
+        crate::tray::sync();
+    });
 
     // «Как в системе» следит за темой Windows и на ходу. На Linux её отдаёт портал через
     // gdbus, запускать его каждые пару секунд не стоит.
@@ -3128,6 +3157,8 @@ pub fn run(start_hidden: bool, mut cfg: Config) -> Result<(), slint::PlatformErr
 
     #[cfg(windows)]
     let start_hidden = start_hidden && crate::tray::ensure_icon();
+    #[cfg(target_os = "linux")]
+    let start_hidden = start_hidden && crate::tray::begin_hidden_start();
     if !start_hidden {
         reveal(&ui);
     }
@@ -3251,7 +3282,7 @@ fn install_mpris(ui: &AppWindow, player: &Player) {
     });
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, PartialEq, Eq)]
 enum CloseAction {
     Quit,
@@ -3259,8 +3290,8 @@ enum CloseAction {
     Minimize,
 }
 
-#[cfg(any(windows, test))]
-fn bind_windows_close(
+#[cfg(any(not(target_os = "macos"), test))]
+fn bind_close(
     ui: &AppWindow,
     ensure_icon: impl Fn() -> bool + 'static,
     apply: impl Fn(&AppWindow, CloseAction) + 'static,
@@ -3268,7 +3299,8 @@ fn bind_windows_close(
     let weak = ui.as_weak();
     ui.global::<App>().on_close(move || {
         let Some(ui) = weak.upgrade() else { return quit() };
-        let action = if !ui.global::<App>().get_close_to_tray() {
+        let app = ui.global::<App>();
+        let action = if !app.get_tray() || !app.get_close_to_tray() {
             CloseAction::Quit
         } else if ensure_icon() {
             CloseAction::Hide
@@ -3288,10 +3320,25 @@ fn bind_windows_close(
     });
 }
 
+/// Спрятать окно в трей. На Wayland оно при этом уничтожается, поэтому место и размер
+/// запоминаем сразу, а не при выходе.
+#[cfg(not(target_os = "macos"))]
+fn hide_to_tray(ui: &AppWindow, places: &Places) {
+    save_places(ui, places);
+    sys::hide(ui.window());
+    sys::trim_memory();
+}
+
 #[cfg(windows)]
-fn install_tray(ui: &AppWindow, player: &Player) -> Option<*mut std::ffi::c_void> {
+type TrayWindow = Option<*mut std::ffi::c_void>;
+#[cfg(target_os = "linux")]
+type TrayWindow = ();
+
+#[cfg(not(target_os = "macos"))]
+fn install_tray(ui: &AppWindow, player: &Player, places: &Rc<Places>) -> TrayWindow {
     let weak = ui.as_weak();
     let p = player.clone();
+    let places = places.clone();
     crate::tray::install(
         move |e| {
             use crate::tray::Event;
@@ -3302,12 +3349,15 @@ fn install_tray(ui: &AppWindow, player: &Player) -> Option<*mut std::ffi::c_void
                         reveal(&ui);
                     } else if sys::is_minimized(ui.window()) {
                         sys::raise(ui.window());
-                    } else {
+                    } else if cfg!(windows) {
                         ui.window().set_minimized(true);
+                    } else if crate::tray::ensure_icon() {
+                        hide_to_tray(&ui, &places);
                     }
                 }
                 Event::Show => reveal(&ui),
                 Event::PlayPause => ui.global::<App>().invoke_play_pause(),
+                #[cfg(windows)]
                 Event::Pause => p.send(Cmd::Pause),
                 Event::Prev => p.send(Cmd::Prev),
                 Event::Next => p.send(Cmd::Next),
@@ -3320,15 +3370,27 @@ fn install_tray(ui: &AppWindow, player: &Player) -> Option<*mut std::ffi::c_void
         },
         {
             let weak = ui.as_weak();
+            #[cfg(windows)]
             let p = player.clone();
             move || {
-                let minimized = weak.upgrade().is_none_or(|ui| !sys::is_shown(ui.window()) || sys::is_minimized(ui.window()));
-                let s = p.state();
+                let ui = weak.upgrade();
+                #[cfg(windows)]
+                let (playing, track) = {
+                    let state = p.state();
+                    (state.playing, state.track.is_some())
+                };
+                #[cfg(target_os = "linux")]
+                let (playing, track, lang) = ui.as_ref().map(|ui| {
+                    let app = ui.global::<App>();
+                    (app.get_playing(), app.get_has_track(), app.get_lang())
+                }).unwrap_or_default();
                 crate::tray::MenuState {
-                    minimized,
-                    playing: s.playing,
-                    can_prev: s.track.is_some(),
-                    can_next: s.track.is_some(),
+                    #[cfg(target_os = "linux")]
+                    lang,
+                    minimized: ui.as_ref().is_none_or(|ui| !sys::is_shown(ui.window()) || sys::is_minimized(ui.window())),
+                    playing,
+                    can_prev: track,
+                    can_next: track,
                 }
             }
         },
@@ -4617,16 +4679,43 @@ impl Ctx {
                 st.cfg.discord_enabled = on;
                 st.cfg.save();
             }
+            #[cfg(not(target_os = "macos"))]
+            "tray" => {
+                let on = !app.get_tray();
+                app.set_tray(on);
+                crate::tray::set_visible(on);
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.cfg.tray = on;
+                    st.cfg.save();
+                }
+                if on { self.warn_without_tray(); }
+            }
+            #[cfg(not(target_os = "macos"))]
             "close-to-tray" => {
                 let on = !app.get_close_to_tray();
                 app.set_close_to_tray(on);
-                let mut st = self.st.borrow_mut();
-                st.cfg.close_to_tray = on;
-                st.cfg.save();
+                {
+                    let mut st = self.st.borrow_mut();
+                    st.cfg.close_to_tray = on;
+                    st.cfg.save();
+                }
+                if on { self.warn_without_tray(); }
+            }
+            "start-in-tray" => {
+                let on = !app.get_start_in_tray();
+                if !app.get_autostart() || sys::set_autostart(true, on) {
+                    app.set_start_in_tray(on);
+                    let mut st = self.st.borrow_mut();
+                    st.cfg.start_in_tray = on;
+                    st.cfg.save();
+                } else {
+                    self.toast("Не удалось изменить автозапуск");
+                }
             }
             "autostart" => {
                 let on = !app.get_autostart();
-                if sys::set_autostart(on) {
+                if sys::set_autostart(on, app.get_start_in_tray()) {
                     app.set_autostart(on);
                 } else {
                     self.toast("Не удалось изменить автозапуск");

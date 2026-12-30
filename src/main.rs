@@ -43,7 +43,7 @@ mod sys;
 #[cfg(test)]
 mod test_server;
 mod tags;
-#[cfg(windows)]
+#[cfg(not(target_os = "macos"))]
 mod tray;
 mod update;
 mod yandex_id;
@@ -111,11 +111,21 @@ fn launch() -> Result<(), slint::PlatformError> {
     // По app_id (Wayland) и WM_CLASS (X11) окружение находит .desktop и значок.
     #[cfg(target_os = "linux")]
     slint::set_xdg_app_id(env!("CARGO_PKG_NAME"))?;
-    sys::refresh_autostart();
-    // Без трея на Linux спрятанное окно было бы не вернуть.
-    let start_hidden = cfg!(windows) && std::env::args().any(|a| a == "--tray");
+    sys::refresh_autostart(cfg.start_in_tray);
+    let start_hidden = tray_start_requested(cfg.tray, std::env::args_os());
     gui::run(start_hidden, cfg)
+}
 
+fn tray_start_requested(enabled: bool, mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    cfg!(any(windows, target_os = "linux")) && enabled && args.any(|arg| arg == "--tray")
+}
+
+#[test]
+fn tray_start_requires_platform_support_icon_and_explicit_flag() {
+    let args = || ["music-rust", "--tray"].into_iter().map(std::ffi::OsString::from);
+    assert_eq!(tray_start_requested(true, args()), cfg!(any(windows, target_os = "linux")));
+    assert!(!tray_start_requested(false, args()));
+    assert!(!tray_start_requested(true, args().take(1)));
 }
 
 #[cfg(windows)]

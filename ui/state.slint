@@ -550,10 +550,12 @@ export global App {
     // Статус «Слушает» в профиле Discord и что с ним сейчас.
     in property <bool> discord-on;
     in property <string> discord-status;
-    // Запуск вместе с Windows (сразу в трее).
+    // Запуск вместе с системой, `start-in-tray` — без окна, сразу в трее.
     in property <bool> autostart;
+    in property <bool> start-in-tray;
+    // Значок в трее (Windows и Linux) и сворачивание в него крестиком.
+    in property <bool> tray;
     in property <bool> close-to-tray;
-    // На Linux нет трея и словарей официального клиента.
     in property <bool> windows;
     in property <bool> macos;
     // Есть словари для en/uz/kk (из установленного официального клиента).

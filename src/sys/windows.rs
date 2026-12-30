@@ -287,9 +287,10 @@ pub fn system_light_theme() -> bool {
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_NAME: &str = env!("CARGO_PKG_NAME");
 
-/// Команда автозапуска: этот exe, сразу в трее.
-fn autostart_command() -> Option<String> {
-    Some(format!("\"{}\" --tray", std::env::current_exe().ok()?.display()))
+/// Команда автозапуска: этот exe, `hidden` — сразу в трее.
+fn autostart_command(hidden: bool) -> Option<String> {
+    let arg = if hidden { " --tray" } else { "" };
+    Some(format!("\"{}\"{arg}", std::env::current_exe().ok()?.display()))
 }
 
 /// Записан ли автозапуск вместе с Windows.
@@ -299,23 +300,23 @@ pub fn autostart_enabled() -> bool {
 }
 
 /// Включить или выключить автозапуск (HKCU\…\Run, права администратора не нужны).
-pub fn set_autostart(on: bool) -> bool {
+pub fn set_autostart(on: bool, hidden: bool) -> bool {
     let (key, name) = (wide(RUN_KEY), wide(RUN_NAME));
     unsafe {
         if !on {
             let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr());
             return r == 0 || r == ERROR_FILE_NOT_FOUND;
         }
-        let Some(cmd) = autostart_command() else { return false };
+        let Some(cmd) = autostart_command(hidden) else { return false };
         let data = wide(&cmd);
         RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), REG_SZ, data.as_ptr().cast(), (data.len() * 2) as u32) == 0
     }
 }
 
 /// Exe перенесли в другую папку — поправить путь в автозапуске, если он включён.
-pub fn refresh_autostart() {
+pub fn refresh_autostart(hidden: bool) {
     if autostart_enabled() {
-        set_autostart(true);
+        set_autostart(true, hidden);
     }
 }
 

@@ -71,11 +71,10 @@ skia-bindings = { version = "0.153.3", default-features = false, features = ["sv
 
 [target.'cfg(target_os = "linux")'.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
-# MPRIS на zbus 5, как у slint: второй копии zbus в сборке нет. async-io и futures-lite
-# приходят вместе с zbus и нужны для таймера и ожидания двух задач без tokio.
 mpris-server = "0.10"
 async-io = "2"
 futures-lite = "2"
+ksni = { version = "0.4.0", default-features = false, features = ["zruntime", "blocking"] }
 # Токен в связке ключей (GNOME Keyring, KWallet) через тот же zbus.
 secret-service = { version = "5.2", default-features = false, features = ["rt-async-io-crypto-rust"] }
 

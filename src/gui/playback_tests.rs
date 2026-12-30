@@ -64,7 +64,7 @@ fn offline_controls_are_visible_before_any_network_or_login() {
 }
 
 #[test]
-fn windows_caption_mini_player_and_system_close_share_the_tray_preference() {
+fn caption_mini_player_and_system_close_share_the_tray_preference() {
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().unwrap();
     let app = ui.global::<App>();
@@ -76,7 +76,7 @@ fn windows_caption_mini_player_and_system_close_share_the_tray_preference() {
     let result = actions.clone();
     let available = Rc::new(Cell::new(false));
     let icon = available.clone();
-    bind_windows_close(&ui, move || icon.get(), move |_, action| result.borrow_mut().push(action));
+    bind_close(&ui, move || icon.get(), move |_, action| result.borrow_mut().push(action));
     ui.show().unwrap();
     for mini in [false, true] {
         app.set_mini(mini);
@@ -86,12 +86,14 @@ fn windows_caption_mini_player_and_system_close_share_the_tray_preference() {
         slint::platform::update_timers_and_animations();
         for playing in [false, true] {
             app.set_playing(playing);
-            for (enabled, working, expected) in [
-                (false, true, CloseAction::Quit),
-                (true, true, CloseAction::Hide),
-                (true, false, CloseAction::Minimize),
-                (false, false, CloseAction::Quit),
+            for (tray, enabled, working, expected) in [
+                (true, false, true, CloseAction::Quit),
+                (true, true, true, CloseAction::Hide),
+                (true, true, false, CloseAction::Minimize),
+                (true, false, false, CloseAction::Quit),
+                (false, true, true, CloseAction::Quit),
             ] {
+                app.set_tray(tray);
                 app.set_close_to_tray(enabled);
                 available.set(working);
                 let position = slint::LogicalPosition::new(x, 16.);
@@ -861,6 +863,7 @@ fn offline_library_accepts_clicks_above_login_on_desktop() {
 fn test_view(api: Api) -> (Rc<Ctx>, AppWindow, Net, impl Fn() -> Vec<Cmd>) {
     i_slint_backend_testing::init_no_event_loop();
     let ui = AppWindow::new().unwrap();
+    ui.show().unwrap();
     let (player, commands) = Player::recording();
     let ctx = context(&ui, &player, Images::isolated(), Default::default(), Config::default(), true, false);
     let app = ui.global::<App>();

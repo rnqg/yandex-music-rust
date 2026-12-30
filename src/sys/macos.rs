@@ -208,7 +208,7 @@ pub fn autostart_enabled() -> bool {
     })
 }
 
-pub fn set_autostart(on: bool) -> bool {
+pub fn set_autostart(on: bool, _hidden: bool) -> bool {
     let Some(item) = login_item() else {
         return false;
     };
@@ -229,7 +229,7 @@ pub fn set_autostart(on: bool) -> bool {
     true
 }
 
-pub fn refresh_autostart() {}
+pub fn refresh_autostart(_hidden: bool) {}
 
 struct Instance {
     socket: PathBuf,

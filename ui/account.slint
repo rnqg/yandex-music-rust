@@ -535,12 +535,26 @@ export component SettingsPage inherits Rectangle {
             }
             SettingItem {
                 title: App.windows ? T.t("Запускать вместе с Windows") : T.t("Запускать вместе с системой");
-                desc: App.windows ? T.t("Приложение откроется в трее, без окна") : T.t("Приложение откроется при входе в систему");
+                desc: T.t("Приложение откроется при входе в систему");
                 toggle: true;
                 on: App.autostart;
                 clicked => { App.setting("autostart"); }
             }
-            if App.windows: SettingItem {
+            if !App.macos && App.tray && App.autostart: SettingItem {
+                title: T.t("Запускать свёрнутым в трей");
+                desc: T.t("При запуске вместе с системой окно не откроется");
+                toggle: true;
+                on: App.start-in-tray;
+                clicked => { App.setting("start-in-tray"); }
+            }
+            if !App.macos: SettingItem {
+                title: T.t("Значок в трее");
+                desc: T.t("Управление плеером из области уведомлений");
+                toggle: true;
+                on: App.tray;
+                clicked => { App.setting("tray"); }
+            }
+            if !App.macos && App.tray: SettingItem {
                 title: T.t("Сворачивать в трей при закрытии");
                 desc: T.t("Крестик скроет окно, музыка продолжит играть");
                 toggle: true;
